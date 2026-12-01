@@ -52,7 +52,7 @@ def used_actions(exported: Path):
 
 
 def trim_assemblies(folder: Path, version: str, references: list):
-    """TrimAssemblies (compiled by pipeline.compile_tools) on the rewritten assemblies in folder, with
+    """TrimAssemblies (compiled by the pipeline's after_rewrite) on the rewritten assemblies in folder, with
     the action names the export's data uses. Its output goes to artifacts/downgrade/trim.log."""
     exported = WORK / f'rip-{version}' / 'ExportedProject'
     if not (exported / 'Assets').exists():

@@ -20,12 +20,11 @@ from asset_rules import (
     PLATFORM_TEXTURE_FORMATS,
     SCENE_REFERENCE_FOLDERS_SKIPPED,
     TEXTURE_PLATFORM_ENTRY,
-    current_bytes,
-    current_text,
     dxt_format,
     script_file_id,
 )
 from common import YAML_FILES, expect, folder_meta, guid_for, listing, log, meta_guid, meta_of, scan
+from vitakit.downgrade.rules import current_bytes, current_text
 
 VIDEO_SUFFIXES = {'.webm', '.mp4', '.mov', '.ogv'}
 FOLDER = Path('Assets') / 'CrowVideo'

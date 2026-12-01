@@ -14,9 +14,9 @@ import json
 import re
 from pathlib import Path
 
-import progress
-from asset_rules import current_text
 from common import BUILTIN_STANDARD, NAME_LINE, NUMBER, VECTOR, WORK, game_data, log, require
+from vitakit.downgrade import progress
+from vitakit.downgrade.rules import current_text
 
 STANDARD = re.compile(rf'^  m_Shader: {re.escape(BUILTIN_STANDARD)}$', re.MULTILINE)
 CACHE = WORK / 'material-keywords.json'

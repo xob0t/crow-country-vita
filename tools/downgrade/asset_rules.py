@@ -9,7 +9,6 @@ import struct
 import sys
 from pathlib import Path
 
-import progress
 from common import (
     BUILTIN_LEGACY_DIFFUSE,
     BUILTIN_PARTICLES_SURFACE,
@@ -32,22 +31,8 @@ from common import (
     require,
     scan,
 )
-
-
-def current_bytes(exported: Path, overlay: dict, relative: Path):
-    """A file as the rules before left it: its overlay entry, else the export's file. An overlay entry is
-    the file's bytes, or the Path of a file to copy (rules that change thousands of meshes or 1 GB of
-    scenes write their results to work/ instead of holding them, and name_overlay moves files by path);
-    every rule reads entries through this, or current_text, so it takes either."""
-    content = overlay.get(relative)
-    if content is None:
-        return (exported / relative).read_bytes()
-    return content.read_bytes() if isinstance(content, Path) else content
-
-
-def current_text(exported: Path, overlay: dict, relative: Path):
-    """current_bytes as text."""
-    return current_bytes(exported, overlay, relative).decode('utf-8')
+from vitakit.downgrade import progress
+from vitakit.downgrade.rules import current_bytes, current_text, project
 
 
 def script_file_id(namespace: str, name: str):
@@ -2203,19 +2188,13 @@ def addressables_overlay(exported: Path):
     return added, excluded
 
 
-# Player settings whose 2018 defaults differ from the source version's behaviour.
-SETTING_RULES = {
-    # Unity 2019.3 removed the launch-time resolution dialog; 2018 shows it unless disabled.
-    'displayResolutionDialog': '0',
-    # The game ships without a player log (boot.config nolog); the port's test tools read it.
-    'usePlayerLog': '1',
-}
-# Per platform. The PS Vita player starts in power mode A, with the GPU at 111 MHz; mode C (2)
-# raises the GPU clock and gives up the camera and full screen brightness (The Drifter's port).
+# Player settings per platform, over the kit's (project.SETTING_RULES: no resolution dialog, the player log on). The
+# PS Vita player starts in power mode A, with the GPU at 111 MHz; mode C (2) raises the GPU clock and gives up the
+# camera and full screen brightness (The Drifter's port). Unity keeps PlayerPrefs (the game's display, sound and
+# control settings) under the company and product name, in the registry on Windows: test players get their own,
+# apart from the game's.
 PLATFORM_SETTING_RULES = {
     'vita': {'psp2PowerMode': '2'},
-    # Unity keeps PlayerPrefs (the game's display, sound and control settings) under the company and
-    # product name, in the registry on Windows: test players get their own, apart from the game's.
     'windows': {'productName': 'Crow Country 2018 port'},
 }
 
@@ -2226,105 +2205,19 @@ PLATFORM_QUALITY_RULES = {
     'vita': {'shadowResolution': '1'},
 }
 
-# Physics settings. Unity 2022 says when physics steps with m_SimulationMode (0: in FixedUpdate,
-# the game's), where 2018 has m_AutoSimulation, which the export wrote as 0: no rigidbody moved in
-# the port, so Mara turned but never walked (her walk is PlayMaker AddForce on her rigidbody), and
-# nothing fell or flew.
-PHYSICS_RULES = {'m_AutoSimulation': '1'}
-
-
-# The export writes the game's productGUID as Unity 2022 does, a mapping of its four 32-bit words, which 2018.2
-# doesn't read: the editor then made a new random one at every build, into the project's settings and the
-# player's PlayerSettings, so no two builds were the same. Written in 2018's form, 32 hex digits, each word's
-# from its lowest four bits up.
-PRODUCT_GUID = re.compile(r'^  productGUID:\n((?:    data\[\d\]: \d+\n){4})', re.MULTILINE)
-
-
-def product_guid(text: str):
-    match = PRODUCT_GUID.search(text)
-    if not match:
-        sys.exit('ProjectSettings has no productGUID in the form the export writes (four data[] words)')
-    words = [int(word) for word in re.findall(r': (\d+)', match[1])]
-    digits = ''.join(f'{(word >> (4 * i)) & 15:x}' for word in words for i in range(8))
-    return text[: match.start()] + f'  productGUID: {digits}\n' + text[match.end() :]
-
 
 def settings_overlay(exported: Path, platform: str):
-    relative = Path('ProjectSettings') / 'ProjectSettings.asset'
-    text = (exported / relative).read_text(encoding='utf-8')
-    text = product_guid(text)
-    for key, value in {**SETTING_RULES, **PLATFORM_SETTING_RULES.get(platform, {})}.items():
-        text, count = re.subn(rf'^(  {key}:).*$', rf'\g<1> {value}', text, flags=re.MULTILINE)
-        if count == 0:
-            # Keys the source version no longer has; the file holds one PlayerSettings mapping.
-            text = text.rstrip('\n') + f'\n  {key}: {value}\n'
-        elif count > 1:
-            sys.exit(f'ProjectSettings has {count} entries for {key}')
-    overlay = {relative: text.encode('utf-8')}
-    quality_rules = PLATFORM_QUALITY_RULES.get(platform, {})
-    if quality_rules:
-        relative = Path('ProjectSettings') / 'QualitySettings.asset'
-        text = (exported / relative).read_text(encoding='utf-8')
-        for key, value in quality_rules.items():
-            # The levels' entries, indented under m_QualitySettings; the game has one level.
-            text, count = re.subn(rf'^(    {key}:).*$', rf'\g<1> {value}', text, flags=re.MULTILINE)
-            if count != 1:
-                sys.exit(f'QualitySettings has {count} entries for {key}, expected one quality level')
-        overlay[relative] = text.encode('utf-8')
-    relative = Path('ProjectSettings') / 'DynamicsManager.asset'
-    text = (exported / relative).read_text(encoding='utf-8')
-    for key, value in PHYSICS_RULES.items():
-        text, count = re.subn(rf'^(  {key}:).*$', rf'\g<1> {value}', text, flags=re.MULTILINE)
-        if count != 1:
-            sys.exit(f'DynamicsManager has {count} entries for {key}')
-    overlay[relative] = text.encode('utf-8')
-    return overlay
-
-
-NATIVE_PLUGIN_META = """fileFormatVersion: 2
-guid: {guid}
-PluginImporter:
-  serializedVersion: 2
-  iconMap: {{}}
-  executionOrder: {{}}
-  isPreloaded: 0
-  isOverridable: 0
-  platformData:
-  - first:
-      Any:
-    second:
-      enabled: 0
-      settings: {{}}
-  - first:
-      Editor: Editor
-    second:
-      enabled: 1
-      settings:
-        CPU: x86_64
-        OS: Windows
-  - first:
-      Standalone: Win64
-    second:
-      enabled: 1
-      settings:
-        CPU: AnyCPU
-  userData:
-  assetBundleName:
-  assetBundleVariant:
-"""
-
-
-def native_plugin_overlay(game: Path):
-    """AssetRipper exports managed code only; carry the game's 64-bit native plugins over (Steam,
-    GOG Galaxy, Rewired's DirectInput, AVPro's capture) for Windows players."""
-    source = game_data(game) / 'Plugins' / 'x86_64'
-    folder = Path('Assets') / 'Plugins' / 'x86_64'
-    overlay = folder_meta(folder)
-    for dll in sorted(source.glob('*.dll')):
-        overlay[folder / dll.name] = dll.read_bytes()
-        overlay[meta_of(folder / dll.name)] = NATIVE_PLUGIN_META.format(guid=guid_for('native', dll.name)).encode()
-    log('Native plugins: ' + ', '.join(p.name for p in overlay if p.suffix == '.dll'))
-    return overlay
+    """ProjectSettings (2018's productGUID, project.SETTING_RULES and PLATFORM_SETTING_RULES), QualitySettings
+    (PLATFORM_QUALITY_RULES, on the game's one quality level) and DynamicsManager (project.PHYSICS_RULES: Unity 2022
+    says when physics steps with m_SimulationMode, which the export wrote as 2018's m_AutoSimulation 0, so no
+    rigidbody moved: Mara turned but never walked, and nothing fell or flew)."""
+    return project.settings_overlay(
+        exported,
+        platform,
+        platform_player=PLATFORM_SETTING_RULES,
+        platform_quality=PLATFORM_QUALITY_RULES,
+        one_quality_level=True,
+    )
 
 
 # CrowVita/Lit (vita_shaders/CrowLit.shader, compat/VitaLit.cs): Standard with every light in its
