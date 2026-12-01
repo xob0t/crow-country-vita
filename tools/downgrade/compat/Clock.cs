@@ -114,15 +114,23 @@ namespace CrowCompat
 
         // When the keeper's current check started (UtcNow ticks; 0 before the first).
         static long checkStarted;
+        // The current check was found stale, or held, once: it stays so for the rest of the pass (keeper thread only),
+        // so a clock that steps back after a suspend can't make a later test of the same pass pass again.
+        static bool passStale, passHeld;
 
         // On the keeper's thread: its current check started over KeeperGap ago by the wall clock, so the app was
-        // suspended part way through it (or the check waited that long for a lock). The main thread's sets (start,
-        // the cycles' changes) aren't checked.
+        // suspended part way through it (or the check waited that long for a lock), or the clock stepped back by that
+        // much since (a false hold at worst). Latched for the rest of the pass. The main thread's sets (start, the
+        // cycles' changes) aren't checked.
         static bool Stale()
         {
             if (Thread.CurrentThread != keeper) return false;
-            long started = Interlocked.Read(ref checkStarted);
-            return started != 0 && DateTime.UtcNow.Ticks - started > TimeSpan.FromSeconds(KeeperGap).Ticks;
+            if (passStale) return true;
+            long started = Interlocked.Read(ref checkStarted), limit = TimeSpan.FromSeconds(KeeperGap).Ticks;
+            if (started == 0) return false;
+            long age = DateTime.UtcNow.Ticks - started;
+            if (age > limit || age < -limit) passStale = true;
+            return passStale;
         }
 
         // On the keeper's thread, just before a set: a hold began since the check started (Unity's focus event, or a
@@ -131,8 +139,9 @@ namespace CrowCompat
         static bool Blocked()
         {
             if (Thread.CurrentThread != keeper) return false;
-            bool hold = PowerWatch.Hold;
-            return hold || Stale();
+            if (PowerWatch.Hold) passHeld = true;
+            bool stale = Stale();
+            return passHeld || stale;
         }
 
         // The waits the keeper sits out after a wake it saw itself: Settle seconds of its own 2 s waits, counted
@@ -157,6 +166,7 @@ namespace CrowCompat
                 // or the other. A pass that itself takes over a second (a -crow-log-sync write to a slow card) then
                 // counts as a wake: a false hold, which only delays the clocks.
                 long now = DateTime.UtcNow.Ticks;
+                passStale = passHeld = false;
                 Interlocked.Exchange(ref checkStarted, now);
                 double gap = (now - last) / (double)TimeSpan.TicksPerSecond - WaitMs / 1000.0;
                 last = now;
@@ -193,7 +203,7 @@ namespace CrowCompat
                         if (keepArm && !Blocked()) keepArm = Apply(null);
                         for (int which = Gpu; which <= Xbar; which++)
                             if (keepFixed[which] && !Blocked()) keepFixed[which] = ApplyFixed(which, null);
-                        holding = PowerWatch.Hold;
+                        holding = PowerWatch.Hold || passHeld;
                         stale = Stale();
                         if (stale || holding)
                         {
