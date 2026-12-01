@@ -17,7 +17,14 @@ unity = "2018.2.19f1"
 prefix = "Crow"
 game_assembly = "Recovered.CrowCountry"
 
-# [builder]: none; the editor builds the PS Vita player ([setup] vita = "editor")
+[builder]
+content_id = "IV0000-CROW00001_00-CROWCOUNTRYVITA0"
+short_title = "Crow Country"
+texture_resize = "importer"
+build_lock = true
+remove_stale = true
+incomplete_marker = true
+hooks = "tools/builder/port_hooks.py"
 
 [downgrade]
 player_exe = "CrowCountry.exe"
@@ -30,7 +37,7 @@ saves_folder = "CrowCountry"
 host_fallbacks = ["DRIFTER_VITA_HOST"]
 
 [setup]
-vita = "editor"
+vita = "builder"
 
 [paths]
 longest = { vita = 114, il2cpp = 150 }   # max roots 144 (the link result) and 108 (the IL2CPP Windows player)
