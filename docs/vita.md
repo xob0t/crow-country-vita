@@ -52,7 +52,7 @@ uv run tools/downgrade/vita.py crashes --pull           # the newest crash dump,
 
 | Command | Effect |
 | --- | --- |
-| `sync [--build dir]` | Upload the files that changed since the last sync into `ux0:app/CROW00001`. It quits a running game first, since replacing files under it crashes it. |
+| `sync [--build dir]` | Upload the files that changed since the last sync into `ux0:app/CROW00001` (tracked in `ux0:app/CROW00001/crow-sync.json` on the console). It quits a running game first, since replacing files under it crashes it. |
 | `seed --build dir` | Record a build as installed, from its VPK say, without uploading. The next sync then sends only the differences. |
 | `install [--build dir]` | Package the build as a VPK and stream it to the installer. This also applies `param.sfo` changes. |
 | `launch`, `quit`, `run` | Start the game, quit all apps, or quit, sync and launch. |
@@ -381,7 +381,7 @@ Code in `compat/Clock.cs`, `compat/PowerWatch.cs`, `compat/Threads.cs` and `comp
 
 CrowClock sets the clocks.
 It is a library inside the game package, `Media/Plugins/CrowClock.suprx`, not a system plugin.
-The source is in `tools/downgrade/native/clock`, and `build` and `quickcode` put it in the package.
+The source is in `vita-port-kit`'s `native/clock` (rendered with Crow Country's names into `work/native/clock`), and `build` and `quickcode` put it in the package.
 By default it sets the CPU to 444 MHz and the GPU to 222 MHz.
 A thread checks the clocks every 2 s and sets them again after a suspend or a power mode change.
 After a wake it waits until the system has settled first ([Sleep and resume](#sleep-and-resume)).
@@ -647,7 +647,7 @@ The history is in [status-log.md](status-log.md), in the entries Pool's boss fig
 When the player crashes, the console writes a dump to `ux0:data`.
 `vita.py crashes` lists the dumps.
 `vita.py crashes --pull` fetches the newest into `artifacts/vita/` and prints the crashed thread's call chain.
-It reads the dump with [vita-parse-core](https://github.com/xyzz/vita-parse-core), which it downloads into `tools/external` on first use.
+It reads the dump with [vita-parse-core](https://github.com/xyzz/vita-parse-core), which it downloads into `%LOCALAPPDATA%\vita-port-kit` on first use.
 Names come from the SDK's `psp2bin` and the build's `SymbolFiles`.
 `--thread main` prints the main thread instead, and `--dump FILE` reads a dump already on the PC.
 
