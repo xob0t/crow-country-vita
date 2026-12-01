@@ -25,7 +25,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from common import split_at_dashes
+from common import powershell_env, split_at_dashes
 
 kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 user32 = ctypes.WinDLL('user32', use_last_error=True)
@@ -213,6 +213,7 @@ def run(exe: Path, log: Path, arguments, timeout=None, on_start=None):
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=powershell_env(),
         creationflags=CREATE_NO_WINDOW,
     )
     try:
