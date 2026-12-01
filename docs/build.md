@@ -71,7 +71,7 @@ uv run tools/setup.py download editor il2cpp vita assetripper dotnet cecil --to 
 
 ### The game
 
-The Steam and GOG releases build the same game. They have the same assets, and their code differs only in the store it signs in to. The pipeline replaces both store libraries with stubs (`STUBBED_ON` in `pipeline.py`), so no player signs in to Steam or GOG Galaxy.
+The Steam and GOG releases build the same game. They have the same assets, and their code differs only in the store it signs in to. The pipeline replaces both store libraries with stubs (`CrowCountry.stubbed_on` in `pipeline.py`), so no player signs in to Steam or GOG Galaxy.
 
 The pipeline reads the game from `CROW_GAME` if it is set. Otherwise it looks in `C:\Program Files (x86)\Steam\steamapps\common\Crow Country`, then in `C:\GOG Games\Crow Country`. Setup also searches your other Steam libraries and the folder GOG's installer recorded. If it finds the game in one of them, it offers to set `CROW_GAME`.
 
@@ -203,7 +203,7 @@ uv run tools/downgrade/vita.py --build builds/crow-2018.2.19f1-vita-scenes insta
 
 ### Build switches
 
-These environment variables change what a stage writes, for experiments and measurements. The list is `BUILD_SWITCHES` in `tools/downgrade/common.py`.
+These environment variables change what a stage writes, for experiments and measurements. The list is registered via `add_switches` in `tools/downgrade/common.py` (stored in `vitakit.common.BUILD_SWITCHES`, with `CROW_GFX_JOBS` from the kit).
 
 - `pipeline.py` stops before any stage on a value a switch doesn't take.
 - Each stage logs the values in effect.
@@ -276,11 +276,11 @@ After a build, the editor also rewrites some project files it imported, such as 
 
 If `compare` reports a new difference, something new varies or one of the pipeline's fixes stopped working. These are the fixes:
 
-- `pipeline.reproducible_assembly` sets the time stamp, module ID and a GUID in the tools' assemblies, since the .NET Framework's `csc` has no `/deterministic`.
+- `vitakit.downgrade.pipeline.reproducible_assembly` sets the time stamp, module ID and a GUID in the tools' assemblies, since the .NET Framework's `csc` has no `/deterministic`.
 - `Merge.PickSeed` in `compat/Merge.cs` seeds each of the build's random picks from where its script is.
-- `asset_rules.product_guid` fixes the project's `productGUID`, and `asset_rules.name_overlay` the names of assets whose names can't be file names.
+- `vitakit.downgrade.rules.project.product_guid` fixes the project's `productGUID`, and `asset_rules.name_overlay` the names of assets whose names can't be file names.
 - `unity/MeshCombineBake.cs` zeroes `combineTime`, and `unity/DowngradeBuild.cs` fixes a prefab instance ID in `Assets/CrowMara.unity`.
-- `pipeline.reproducible_player_data` sorts the lists in `globalgamemanagers` and derives its build GUID from the content. The `[RuntimeInitializeOnLoadMethod]` methods then run in a fixed order, CrowCompat's first.
+- `vitakit.downgrade.pipeline.reproducible_player_data` sorts the lists in `globalgamemanagers` and derives its build GUID from the content. The `[RuntimeInitializeOnLoadMethod]` methods then run in a fixed order, CrowCompat's first.
 - `package` gives every file in the VPK the same date and attributes.
 
 ## 3. Install the PS Vita app

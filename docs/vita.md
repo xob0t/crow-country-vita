@@ -35,8 +35,7 @@ On the console the app keeps its files in these folders:
 
 What each command needs on the console:
 
-- `seed` needs no console.
-- `sync`, `log`, `args`, `files` and `crashes` need only an FTP server on port 1337, VitaShell's or vitacompanion's.
+- `sync`, `seed`, `log`, `args`, `files` and `crashes` need only an FTP server on port 1337, VitaShell's or vitacompanion's.
 - The others need vitacompanion's command server on port 1338. `do`, `install` and `shot` need vitacompanion 1.20 or later, and `perf` 1.33.
 - `install`, `perf` and `shot` use commands the released vitacompanion lacks. Without them they stop with a message.
 
@@ -72,7 +71,7 @@ uv run tools/downgrade/vita.py crashes --pull           # the newest crash dump,
 
 When several jobs share the console, take the `vita-device` lock first with `tools/downgrade/lock.py`.
 A person at the console holds it as `user: <purpose>`.
-These commands refuse while someone else holds it: `sync`, `install`, `launch`, `quit`, `run`, `do`, `reboot` and `args`.
+These commands refuse while someone else holds it: `sync`, `seed`, `install`, `launch`, `quit`, `run`, `do`, `reboot` and `args`.
 Run them inside `lock.py run vita-device ...`, or set `CROW_HOLDER=<your holder name>` after `lock.py take`.
 
 `sync`, `install` and `seed` read the build folder under the `vita-build` lock, so a `build` or `quickcode` can't rewrite the files while they go out.
@@ -115,7 +114,7 @@ Mother Russia Bleeds' port has the same clock keeper as this one.
 There, a wake once left the game frozen, the Settings app hung and Wi-Fi gone until a restart.
 The likely cause was the keeper's `scePowerSet*ClockFrequency` call, which came 0 to 2 s after the wake while the system was still restoring its own power state.
 Once, a sleep also froze the keeper part way through a check, and it set the clocks 10 ms before the game had focus again.
-So CrowClock's keeper (`compat/Clock.cs`) has a guard here too (`compat/PowerWatch.cs`).
+So CrowClock's keeper (`kit:compat/Clock.cs`) has a guard here too (`kit:compat/PowerWatch.cs`).
 
 MRB's guard measures the sleep with the wall clock, but this player has no clock that runs on through a sleep.
 `DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`).
@@ -180,7 +179,7 @@ The header comment of each source file in `tools/downgrade/compat` describes its
 | `-crow-video-log` | Log each playing video's clip, frame and time every second. |
 | `-crow-log-sync` | Write the log on the thread that logs instead of on the log's own thread. A write to the memory card can take a second. CROW_LOG_SLOW marks writes of 150 ms or more. |
 
-Code in `compat/Diag.cs`, `compat/Fight.cs`, `compat/InputProbe.cs`, `compat/Window.cs`, `compat/Video.cs` and `compat/ProbeFiles.cs`.
+Code in `compat/Diag.cs`, `compat/Fight.cs`, `compat/InputProbe.cs`, `kit:compat/Window.cs`, `compat/Video.cs` and `compat/ProbeFiles.cs`.
 
 ### Frame timing and dumps
 
@@ -377,7 +376,7 @@ Two more keys: `rzone=off|on` switches the scenes' AudioReverbZones, and `lowpas
 | `-crow-load-priority <p>` | The background loading priority for the player's scene: High, Normal, BelowNormal or Low. Default Normal when the loading thread has moved, else High. |
 | `-crow-thread <name>:<priority>:<cpus>` | With `-crow-audio`, set the priority and CPUs of each thread whose name has `<name>`. Write spaces as underscores. Unity's job workers are `Worker_Thread`. Repeatable. |
 
-Code in `compat/Clock.cs`, `compat/PowerWatch.cs`, `compat/Threads.cs` and `compat/Audio.cs`.
+Code in `kit:compat/Clock.cs`, `kit:compat/PowerWatch.cs`, `compat/Threads.cs` and `compat/Audio.cs`.
 
 CrowClock sets the clocks.
 It is a library inside the game package, `Media/Plugins/CrowClock.suprx`, not a system plugin.
