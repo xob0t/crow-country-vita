@@ -177,6 +177,20 @@ def flags_for(mode, args, run):
     return flags + list(args.extra)
 
 
+def vita_quit(vita):
+    """Quit the game before a run or at cleanup. vita.quit_game() returns (None, message) and quits
+    nothing when vitacompanion lacks perf or perf can't tell which app runs; fall back to
+    vita.quit_all() so runs still work on the released vitacompanion."""
+    stopped, message = vita.quit_game()
+    if stopped is not None:
+        return stopped, message
+    print(f'  {message}; falling back to quit all')
+    reply = vita.quit_all()
+    if reply:
+        print(f'  quit all: {reply}')
+    return True, reply
+
+
 def vita_runs(args):
     from vitakit.downgrade import vita
 
@@ -190,7 +204,7 @@ def vita_runs(args):
         logs.extend(vita_run(vita, mode, run, args, tag_dir) for mode in args.modes for run in range(1, args.runs + 1))
     finally:
         # Whatever happened: the game closed and the flags cleared, so the next launch is the game's own.
-        for step, clean in (('quit', vita.quit_game), ('args', lambda: vita.set_args([]))):
+        for step, clean in (('quit', lambda: vita_quit(vita)), ('args', lambda: vita.set_args([]))):
             try:
                 clean()
             except Exception as error:  # noqa: BLE001 - the cleanup goes on whatever failed
@@ -202,7 +216,7 @@ def vita_runs(args):
 def vita_run(vita, mode, run, args, tag_dir):
     flags = flags_for(mode, args, run)
     print(f'--- {mode} run {run}: {vita.args_line(flags)}')
-    vita.quit_game()
+    vita_quit(vita)
     vita.set_args(flags)
     vita.launch_game()
     started = time.time()
