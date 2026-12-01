@@ -198,7 +198,7 @@ class CrowCountry(Pipeline):
 
 - Its `run(command)` calls keep working; its root-depth check per target is `[paths]`; its rewriter output goes through `progress.run` (logged to the same file) instead of `subprocess.run`.
 - Clock: `kit:compat/Clock.cs` starts from its own `[MethodImpl(MethodImplOptions.NoInlining)]` `Start()` method (with the `kit:compat/PowerWatch.cs` sleep/resume hold enabled, no `VITAKIT_CLOCK_NO_HOLD`), so Windows players no longer log the plugin's library-not-found lines.
-- The rewriter: Broforce's forwarding of generic interface methods runs for it too; its own attribute retargeting and native callback fixes come with the kit's.
+- The rewriter: the kit's forwarding of generic interface methods runs for it too; its own attribute retargeting and native callback fixes come with the kit's.
 
 ## Notes from applying the guide
 
