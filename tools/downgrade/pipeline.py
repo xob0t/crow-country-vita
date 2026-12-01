@@ -129,10 +129,8 @@ class CrowCountry(Pipeline):
         'compat/Particles.cs',
         'compat/SceneSplit.cs',
         'compat/MapPan.cs',
-        # Crow Country's own clock keeper and its sleep and resume guard (settled readings, Unity's events), not the
-        # kit's: the kit's Clock.cs and PowerWatch.cs are another design (a wall-clock gap counts as a wake).
-        'compat/PowerWatch.cs',
-        'compat/Clock.cs',
+        'kit:compat/PowerWatch.cs',
+        'kit:compat/Clock.cs',
         'compat/Audio.cs',
         'compat/AudioCensus.cs',
         'compat/Threads.cs',

@@ -148,7 +148,7 @@ uv run build.py --dry-run             # print the setup command and the stages, 
 1. `rip`. AssetRipper exports the game as a 2018.2 project into `work/rip-2018.2.19f1`, which all targets share. `build.py` skips this stage while the export comes from the same game files, AssetRipper and settings.
 2. `project`. It assembles the Unity project in `work/crow-2018.2.19f1-vita`, or `work/crow-2018.2.19f1` for Windows. It rewrites the game's assemblies, decompiles the shaders and applies the asset rules.
 3. `build`. The editor imports the project in batch mode and builds the player into `builds/crow-2018.2.19f1-vita`. A Windows player goes to `builds/crow-2018.2.19f1/CrowCountry.exe`, or `builds/crow-2018.2.19f1-il2cpp/CrowCountry.exe` for IL2CPP.
-4. `package`, for the PS Vita only. It makes `builds/crow-2018.2.19f1-vita.vpk` with the title ID `CROW00001`. It downloads the game's Steam store images for the LiveArea art. The PS Vita app version (`APP_VER`, passed to the editor as `-vitaAppVersion`) comes from the latest `vMAJOR.MINOR.PATCH` git tag reachable from `HEAD` (`v1.1.2` becomes `01.12`), or `01.00` without one.
+4. `package`, for the PS Vita only. It makes `builds/crow-2018.2.19f1-vita.vpk` with the title ID `CROW00001`. It downloads the game's Steam store images for the LiveArea art. The PS Vita app version (`APP_VER`, passed to the editor as `-vitaAppVersion`) comes from the latest `vMAJOR.MINOR.PATCH` git tag reachable from `HEAD` (`v1.1.2` becomes `01.12`), or `VERSION` in a release ZIP, or `01.00` without one.
 
 `build.py` holds a build lock from `tools/downgrade/lock.py` for the whole run. That is `vita-build` when the targets include the PS Vita, and `pc-build` otherwise. If another job is running the pipeline, `build.py` waits for it.
 
@@ -199,7 +199,7 @@ uv run tools/downgrade/vita.py --build builds/crow-2018.2.19f1-vita-scenes insta
 
 `build --scenes` builds the first scene, Logos, and the named ones into `builds/crow-2018.2.19f1-vita-scenes`. It leaves the full build alone. Use it only for tests, because the game loads scenes by name and loading a scene the build left out fails. `build --development` makes Unity's development player.
 
-[vita.md](vita.md#code-changes-without-a-full-build) has more on quick rounds. The players take `-crow-*` flags for measurements, listed in [vita.md](vita.md#probe-flags). `tools/downgrade/vitalike.py` runs the Windows IL2CPP player at about the PS Vita's CPU speed. The console tools find the console at `CROW_VITA_HOST`, then `VITA_HOST`, then the other ports' variables (such as `DRIFTER_VITA_HOST`).
+[vita.md](vita.md#code-changes-without-a-full-build) has more on quick rounds. The players take `-crow-*` flags for measurements, listed in [vita.md](vita.md#probe-flags). `tools/downgrade/vitalike.py` runs the Windows IL2CPP player at about the PS Vita's CPU speed. The console tools find the console at `CROW_VITA_HOST`, then `VITA_HOST`, then `DRIFTER_VITA_HOST` (`[vita] host_fallbacks` in `port.toml`).
 
 ### Build switches
 

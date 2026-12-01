@@ -27,6 +27,7 @@ desktop = "crow-country-runs"
 [vita]
 title_id = "CROW00001"
 saves_folder = "CrowCountry"
+host_fallbacks = ["DRIFTER_VITA_HOST"]
 
 [setup]
 vita = "editor"
@@ -37,6 +38,7 @@ long_paths_off = 188                     # 70 with Windows' long paths off
 
 [doctor]
 gog_id = "1109825617"
+extra_python_modules = { av = "PyAV" }
 
 [doctor.game_code]
 "cc90ced94d880c2d3b2e4defa8e150c726cd4f65d02e541f23c48c864d756997" = "Steam build 18838972"

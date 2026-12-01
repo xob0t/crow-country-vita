@@ -30,7 +30,7 @@ On the console the app keeps its files in these folders:
 
 ## vita.py
 
-`tools/downgrade/vita.py` drives the installed app at the address in `CROW_VITA_HOST` (or `DRIFTER_VITA_HOST`).
+`tools/downgrade/vita.py` drives the installed app at the address in `CROW_VITA_HOST`, `VITA_HOST`, or `DRIFTER_VITA_HOST`.
 `uv run tools/setup.py --vita-host <address>` sets it.
 
 What each command needs on the console:
