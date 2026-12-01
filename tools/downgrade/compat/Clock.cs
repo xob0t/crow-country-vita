@@ -34,7 +34,9 @@ using UnityEngine;
 // - A clock found off target is set only once it has stayed off for that long in the keeper's own checks (counted in
 //   its 2 s waits). A resume is when the system puts its own clocks back, and so when the keeper would set them; this
 //   waits out the system's restoring before Unity's event says the app is back. Other changes (a power mode change)
-//   are put right as many seconds later.
+//   are put right as many seconds later. A clock whose reading changes starts the wait again, and each set first
+//   checks the clock still reads what the wait counted. A keeper set that doesn't take counts as a failure; the
+//   keeper stops keeping that clock after MaxFailures in a row.
 // The keeper still reads the clocks every 2 s, the moments after a wake included (MRB's diagnostic build read them
 // 1.2 s after a wake, before the fix, and woke normally). A suspend between the last test and the system call itself
 // can't be ruled out from here. A check that throws is skipped and logged (again only when the exception type
@@ -128,21 +130,32 @@ namespace CrowCompat
             return (int)Math.Ceiling(PowerWatch.Settle * 1000.0 / WaitMs);
         }
 
-        // The kept clocks that are off target, as "ARM 333 (target 444), GPU 166 (target 222)", or null. Reads only.
+        // The clocks the keeper's last check read (keeper thread only): a set goes ahead only while the clock still
+        // reads what the settle wait was counted on.
+        static int armSeen;
+        static readonly int[] fixedSeen = new int[2];
+        // The keeper's sets in a row that didn't take, per clock: after MaxFailures it stops keeping that clock. A
+        // single one (a suspend between the set and its read-back) doesn't stop it.
+        const int MaxFailures = 3;
+        static int armFailures;
+        static readonly int[] fixedFailures = new int[2];
+
+        // The kept clocks that are off target, as "ARM 333 (target 444), GPU 166 (target 222)", or null. Reads only;
+        // notes the readings (armSeen, fixedSeen).
         static string OffTarget()
         {
             string off = null;
             if (keepArm)
             {
-                int arm = CrowClockGetArm();
-                if (armExact ? arm != target : arm < target) off = "ARM " + arm + " (target " + target + ")";
+                armSeen = CrowClockGetArm();
+                if (armExact ? armSeen != target : armSeen < target) off = "ARM " + armSeen + " (target " + target + ")";
             }
             for (int which = Gpu; which <= Xbar; which++)
             {
                 if (!keepFixed[which]) continue;
-                int mhz = GetFixed(which);
-                if (mhz != fixedTarget[which])
-                    off = (off == null ? "" : off + ", ") + Names[which] + " " + mhz + " (target " + fixedTarget[which] + ")";
+                fixedSeen[which] = GetFixed(which);
+                if (fixedSeen[which] != fixedTarget[which])
+                    off = (off == null ? "" : off + ", ") + Names[which] + " " + fixedSeen[which] + " (target " + fixedTarget[which] + ")";
             }
             return off;
         }
@@ -150,7 +163,8 @@ namespace CrowCompat
         static void Keep()
         {
             bool held = false;
-            int offChecks = 0;  // the checks in a row that found a clock off target
+            int offChecks = 0;  // the checks in a row that found the clocks off target with the same readings
+            string lastOff = null;
             string failing = null;  // the exception type of the checks failing in a row, null while they work
             while (true)
             {
@@ -162,26 +176,39 @@ namespace CrowCompat
                         if (!held) Debug.Log("CLOCK held (app paused, unfocused or just resumed)");
                         held = true;
                         offChecks = 0;
+                        lastOff = null;
                         continue;
                     }
                     if (held) Debug.Log("CLOCK hold over, checking");
                     held = false;
                     lock (gate)
                     {
+                        // The settle wait counts checks with the same readings: a clock that changes (a fresh reset by a
+                        // resume) starts it again, so one clock's earlier drift can't let another's reset through.
                         string off = OffTarget();
-                        if (off == null) offChecks = 0;
-                        else if (++offChecks <= SettleChecks())
+                        if (off != lastOff) offChecks = 0;
+                        lastOff = off;
+                        if (off != null && ++offChecks <= SettleChecks())
                         {
                             if (offChecks == 1)
                                 Debug.Log("CLOCK off target: " + off + "; setting in " + PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) +
                                           " s unless the app is suspended (a resume resets them)");
                         }
-                        else
+                        else if (off != null)
                         {
                             offChecks = 0;
-                            if (keepArm) keepArm = Apply(null);
+                            lastOff = null;
+                            if (keepArm && !Apply(null) && ++armFailures >= MaxFailures)
+                            {
+                                keepArm = false;
+                                Debug.Log("CLOCK: ARM not kept after " + MaxFailures + " sets in a row that didn't take");
+                            }
                             for (int which = Gpu; which <= Xbar; which++)
-                                if (keepFixed[which]) keepFixed[which] = ApplyFixed(which, null);
+                                if (keepFixed[which] && !ApplyFixed(which, null) && ++fixedFailures[which] >= MaxFailures)
+                                {
+                                    keepFixed[which] = false;
+                                    Debug.Log("CLOCK: " + Names[which] + " not kept after " + MaxFailures + " sets in a row that didn't take");
+                                }
                         }
                     }
                     failing = null;
@@ -190,6 +217,7 @@ namespace CrowCompat
                 {
                     // Skipped; the next pass tries again.
                     offChecks = 0;
+                    lastOff = null;
                     string type = exception.GetType().Name;
                     if (type != failing)
                     {
@@ -224,12 +252,17 @@ namespace CrowCompat
                     if (why != null) Debug.Log("CLOCK " + why + ": " + Names[which] + " " + before + " MHz, target " + goal);
                     return true;
                 }
-                if (Blocked()) return true;  // a resume or refocus since the check began: no set now (Keep holds)
+                bool keeping = Thread.CurrentThread == keeper;
+                // The keeper: no set when the clock no longer reads what its settle wait counted (a reset since), or
+                // after a resume or refocus; it checks again later.
+                if (keeping && (before != fixedSeen[which] || Blocked())) return true;
                 int result = SetFixed(which, goal);
                 int after = GetFixed(which);
                 Debug.Log("CLOCK " + (why ?? "reset") + ": " + Names[which] + " " + before + " -> " + after + " MHz (target " + goal
                     + (result != 0 ? ", error 0x" + result.ToString("X8") : "") + ")");
-                return result == 0 && after == goal;
+                bool took = result == 0 && after == goal;
+                if (keeping && took) fixedFailures[which] = 0;
+                return took;
             }
             catch (Exception e)
             {
@@ -325,11 +358,20 @@ namespace CrowCompat
                     if (why != null) Debug.Log("CLOCK " + why + ": ARM " + before + " MHz, target " + target);
                     return true;
                 }
-                if (Blocked()) return true;  // a resume or refocus since the check began: no set now (Keep holds)
+                bool keeping = Thread.CurrentThread == keeper;
+                if (keeping && (before != armSeen || Blocked())) return true;  // as in ApplyFixed
                 int result = CrowClockSetArm(target);
                 int after = CrowClockGetArm();
                 Debug.Log("CLOCK " + (why ?? "reset") + ": ARM " + before + " -> " + after + " MHz (target " + target
                     + (result != 0 ? ", error 0x" + result.ToString("X8") : "") + ")");
+                // The keeper sets a target that start (or a change) already settled: a read-back that misses it (a
+                // suspend between the set and the read) counts as a failure (Keep), and the target stays.
+                if (keeping)
+                {
+                    bool took = result == 0 && after == target;
+                    if (took) armFailures = 0;
+                    return took;
+                }
                 // A clock set exactly stops being kept when the system (or another plugin) holds another.
                 if (armExact) return result == 0 && after == target;
                 // A target the system refuses would log every 2 s: keep what it allows, or stop.
