@@ -115,26 +115,25 @@ Mother Russia Bleeds' port has the same clock keeper as this one.
 There, a wake once left the game frozen, the Settings app hung and Wi-Fi gone until a restart.
 The likely cause was the keeper's `scePowerSet*ClockFrequency` call, which came 0 to 2 s after the wake while the system was still restoring its own power state.
 Once, a sleep also froze the keeper part way through a check, and it set the clocks 10 ms before the game had focus again.
-So CrowClock's keeper (`compat/Clock.cs`) has the same guard here (`compat/PowerWatch.cs`).
+So CrowClock's keeper (`compat/Clock.cs`) has a guard here too (`compat/PowerWatch.cs`).
 
+MRB's guard measures the sleep with the wall clock, but this player has no clock that runs on through a sleep.
+`DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`).
+The process's own time, which `Stopwatch`, `Thread.Sleep` and `realtimeSinceStartup` use, stands still while the console sleeps.
 Unity 2018.2 on the PS Vita sends no `OnApplicationPause` and no focus off before a sleep, only `OnApplicationFocus(true)` after the wake.
-The guard can only see a wake after it happens:
+So the guard works from what it can see:
 
-- The keeper makes no plugin call while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of a resume, a refocus or a jump of the wall clock.
-- Three watchers look for the jump. The CrowPower thread counts a 1 s sleep that took 4 s more. The main thread counts a frame that took 4 s more by the wall clock than by `realtimeSinceStartup`. The keeper counts its own 2 s wait when it ends 1 s or more late, or 1 s or more early, since a clock that stepped back can hide a suspend.
-- The keeper stamps each check when its wait ends, before the hold test and the gate. Just before each clock set it checks again that no hold has begun and that the stamp is under a second old. If the stamp is older, or the clock has stepped back a second or more since it, it skips the set, logs `CLOCK check cut by a suspend` and holds. Once a pass has been found stale or held, it stays so until the next pass.
-- A clock the system refused, or that read back wrong, in a check that a suspend or a resume cut into stays kept, and the keeper tries it again after the hold.
-- After a wake it saw itself (a late wait or a cut check), the keeper sits out the settle time counted in its own 2 s waits, not read off the wall clock. A suspend can freeze another thread part way through starting a hold and leave its end already past, so the keeper doesn't rely on that for its own wakes. Its stale test comes last before each set, after any wait for PowerWatch's lock.
-- A suspend between that last test and the system call itself can't be ruled out from C#. The native plugin is unchanged.
-- A new wake signal only moves the hold's end later, never earlier. If the wall clock steps back, for example at a time sync once Wi-Fi is back, a hold whose end is more than the settle time ahead starts again from that moment.
+- The keeper makes no clock set while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of Unity's resume or focus event. The settle time is counted on a `Stopwatch` from that event, which comes after the wake, when the process's time runs again. The keeper tests the hold again just before each set.
+- A clock the keeper finds off target is set only once it has stayed off for the settle time in the keeper's own checks, every 2 s. A resume is when the system puts its own clocks back, and so when the keeper would set them. This covers the moments after a wake before Unity's focus event, which the keeper can't otherwise tell from any other moment. After a resume the clocks come back about 5 s after the hold ends. A power mode change is put right about 6 s later instead of 2.
+- The keeper still reads the clocks every 2 s, the moments after a wake included. MRB's diagnostic build read them 1.2 s after a wake, before its fix, and woke normally.
+- A suspend between the keeper's last test and the system call itself can't be ruled out from C#. The native plugin is unchanged.
+- Not covered: the clock sets at startup and from `-crow-cycle`'s `gpu=`, `cpumhz=` and `xbarmhz=` run on the main thread and don't wait for a hold. `-crow-cycle` is a measurement flag.
 - A check that throws is skipped and logged as `CLOCK check failed`, again only when the exception type changes, and the keeper goes on. Before this, an exception ended the keeper thread.
-- Not covered: the clock sets at startup and from `-crow-cycle`'s `gpu=`, `cpumhz=` and `xbarmhz=` run on the main thread and don't wait for a hold. `-crow-cycle` is a measurement flag. The watchers also rely on the wall clock jumping over a sleep, as it did on the console in MRB, so a suspend shorter than a second can go unseen until Unity's focus event.
 
-The log shows how far a resume got:
+The log shows what the app saw:
 
-- `CROW_POWER pause on|off` and `focus on|off`, with the time of day.
-- `CROW_POWER thread back after <s> s` and `main thread back after <s> s`. A long loading frame can also give the main thread's line. That line gives `realtimeSinceStartup`'s step too, and only a wall-clock jump past it starts a hold.
-- The keeper's `CLOCK keeper back after <s> s` and `held`, then `reset` if its first check after the hold sets a clock, and `hold over` with the clocks after that check.
+- `CROW_POWER watching` at the start, then `CROW_POWER pause on|off` and `focus on|off` with `realtimeSinceStartup` and the frame.
+- The keeper's `CLOCK held` and `hold over`, `CLOCK off target: ... setting in <s> s` when it first finds a clock off, and `CLOCK reset` when it sets it.
 
 `-crow-power-log off` silences the CROW_POWER lines, and the hold stays.
 

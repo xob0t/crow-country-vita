@@ -24,17 +24,23 @@ using UnityEngine;
 // exactly that, lower included, at most 444) and xbarmhz=<mhz> (0 stops keeping).
 // The CLOCK log lines give the clocks at start (the bus's too: an application can't set it, status-log.md's
 // clocks of 19 Oct) and before and after each change.
-// Sleep and resume (docs/vita.md, PowerWatch.cs): the keeper makes no plugin call while PowerWatch.Hold says the app
-// is paused, unfocused or less than -crow-clock-settle seconds (default 5) past a resume. The system restores the
-// clocks on its own as it resumes, and in Mother Russia Bleeds' port the same keeper setting them within 2 s of a
-// wake was the likely cause of a hang of the whole console. Its own wake test is tighter than PowerWatch's: a 2 s
-// wait more than KeeperGap (1 s) late counts. A suspend can also freeze the keeper part way through a check (in MRB
-// it set the clocks 10 ms before Unity's focus event), so each check is stamped when its wait ends, before the hold
-// test and the gate, and each set first checks that no hold began and the stamp is under a second old (Blocked). A suspend between that
-// test and the system call itself can't be ruled out from here. A check that throws is skipped and logged (again
-// only when the exception type changes), and the keeper goes on.
-// Lines: "keeper back after <s> s", "held" once per hold, "hold over" with the clocks after its check, "check cut by a
-// suspend", "check failed", and "reset" when it sets them.
+// Sleep and resume (docs/vita.md, PowerWatch.cs). In Mother Russia Bleeds' port the same keeper setting the clocks
+// within 2 s of a wake, while the system was still restoring its power state, was the likely cause of a hang of the
+// whole console; once it set them 10 ms before Unity's focus event, a suspend having frozen it part way through a
+// check. This player has no clock that runs on through a sleep (PowerWatch.cs), so the keeper can't see a sleep
+// itself. Two guards instead:
+// - It makes no set while PowerWatch.Hold: the app paused or unfocused, or less than -crow-clock-settle seconds
+//   (default 5) past Unity's resume or focus event. Tested again just before each set (Blocked).
+// - A clock found off target is set only once it has stayed off for that long in the keeper's own checks (counted in
+//   its 2 s waits). A resume is when the system puts its own clocks back, and so when the keeper would set them; this
+//   waits out the system's restoring before Unity's event says the app is back. Other changes (a power mode change)
+//   are put right as many seconds later.
+// The keeper still reads the clocks every 2 s, the moments after a wake included (MRB's diagnostic build read them
+// 1.2 s after a wake, before the fix, and woke normally). A suspend between the last test and the system call itself
+// can't be ruled out from here. A check that throws is skipped and logged (again only when the exception type
+// changes), and the keeper goes on.
+// Lines: "held" once per hold and "hold over"; "off target ..., setting in <s> s" when a clock is first found off,
+// then "reset" when it sets them; "check failed".
 // Part of CrowCompat; see Compat2018.cs.
 namespace CrowCompat
 {
@@ -107,144 +113,87 @@ namespace CrowCompat
             }
         }
 
-        // The keeper's 2 s wait this much late (by the wall clock) counts as a wake, and a check that has taken this
-        // long since its wait ended makes no set (Stale). A false one costs a hold of -crow-clock-settle seconds.
-        const double KeeperGap = 1.0;
         const int WaitMs = 2000;
 
-        // When the keeper's current check started (UtcNow ticks; 0 before the first).
-        static long checkStarted;
-        // The current check was found stale, or held, once: it stays so for the rest of the pass (keeper thread only),
-        // so a clock that steps back after a suspend can't make a later test of the same pass pass again.
-        static bool passStale, passHeld;
-
-        // On the keeper's thread: its current check started over KeeperGap ago by the wall clock, so the app was
-        // suspended part way through it (or the check waited that long for a lock), or the clock stepped back by that
-        // much since (a false hold at worst). Latched for the rest of the pass. The main thread's sets (start, the
-        // cycles' changes) aren't checked.
-        static bool Stale()
-        {
-            if (Thread.CurrentThread != keeper) return false;
-            if (passStale) return true;
-            long started = Interlocked.Read(ref checkStarted), limit = TimeSpan.FromSeconds(KeeperGap).Ticks;
-            if (started == 0) return false;
-            long age = DateTime.UtcNow.Ticks - started;
-            if (age > limit || age < -limit) passStale = true;
-            return passStale;
-        }
-
-        // On the keeper's thread, just before a set: a hold began since the check started (Unity's focus event, or a
-        // watcher), or the check is stale. The stale test comes last, so a wait for PowerWatch's lock that spanned a
-        // suspend (its holder frozen part way through Resumed, which can then leave an expired deadline) is seen.
+        // On the keeper's thread, just before a set: PowerWatch holds. The main thread's sets (start, the cycles'
+        // changes) aren't held.
         static bool Blocked()
         {
-            if (Thread.CurrentThread != keeper) return false;
-            if (PowerWatch.Hold) passHeld = true;
-            bool stale = Stale();
-            return passHeld || stale;
+            return Thread.CurrentThread == keeper && PowerWatch.Hold;
         }
 
-        // The waits the keeper sits out after a wake it saw itself: Settle seconds of its own 2 s waits, counted
-        // rather than read off the wall clock, so a deadline that a suspend made stale can't shorten them.
-        static int SettleWaits()
+        // The checks a clock must stay off target in before the keeper sets it: Settle seconds of its 2 s waits.
+        static int SettleChecks()
         {
             return (int)Math.Ceiling(PowerWatch.Settle * 1000.0 / WaitMs);
+        }
+
+        // The kept clocks that are off target, as "ARM 333 (target 444), GPU 166 (target 222)", or null. Reads only.
+        static string OffTarget()
+        {
+            string off = null;
+            if (keepArm)
+            {
+                int arm = CrowClockGetArm();
+                if (armExact ? arm != target : arm < target) off = "ARM " + arm + " (target " + target + ")";
+            }
+            for (int which = Gpu; which <= Xbar; which++)
+            {
+                if (!keepFixed[which]) continue;
+                int mhz = GetFixed(which);
+                if (mhz != fixedTarget[which])
+                    off = (off == null ? "" : off + ", ") + Names[which] + " " + mhz + " (target " + fixedTarget[which] + ")";
+            }
+            return off;
         }
 
         static void Keep()
         {
             bool held = false;
-            int sitOut = 0;
+            int offChecks = 0;  // the checks in a row that found a clock off target
             string failing = null;  // the exception type of the checks failing in a row, null while they work
-            long last = DateTime.UtcNow.Ticks;
             while (true)
             {
                 Thread.Sleep(WaitMs);
-                // Stamped before anything that can block (the hold test, the gates), so a suspend in any of it is seen
-                // by Stale; the next wait's gap is measured from this same stamp, so a suspend anywhere after it in this
-                // pass (past the last Stale test, in a log line) is seen by the next gap. Every moment is covered by one
-                // or the other. A pass that itself takes over a second (a -crow-log-sync write to a slow card) then
-                // counts as a wake: a false hold, which only delays the clocks.
-                long now = DateTime.UtcNow.Ticks;
-                passStale = passHeld = false;
-                Interlocked.Exchange(ref checkStarted, now);
-                double gap = (now - last) / (double)TimeSpan.TicksPerSecond - WaitMs / 1000.0;
-                last = now;
                 try
                 {
-                    // A wait that ended a second or more early by the wall clock counts too: the clock stepped back,
-                    // which can hide a suspend in the same wait (a false hold at worst).
-                    if (gap >= KeeperGap || gap <= -KeeperGap)
-                    {
-                        sitOut = SettleWaits();
-                        PowerWatch.Resumed();
-                        Debug.Log("CLOCK keeper back after " + gap.ToString("F1", CultureInfo.InvariantCulture) + " s at " + PowerWatch.Now() +
-                                  ": no clock set for " + PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) + " s");
-                        held = true;
-                        continue;
-                    }
-                    if (sitOut > 0)
-                    {
-                        sitOut--;
-                        continue;
-                    }
                     if (PowerWatch.Hold)
                     {
-                        if (!held) Debug.Log("CLOCK held at " + PowerWatch.Now() + " (app paused, unfocused or just resumed)");
+                        if (!held) Debug.Log("CLOCK held (app paused, unfocused or just resumed)");
                         held = true;
+                        offChecks = 0;
                         continue;
                     }
-                    bool firstAfterHold = held, stale, holding;
+                    if (held) Debug.Log("CLOCK hold over, checking");
+                    held = false;
                     lock (gate)
                     {
-                        // A clock the system refused, or that read back wrong, while a suspend or resume cut in stays
-                        // kept at its target: the pass's verdict is taken once, here (the stale test last), and used
-                        // for everything after it.
-                        bool wasArm = keepArm, wasGpu = keepFixed[Gpu], wasXbar = keepFixed[Xbar];
-                        int wasTarget = target;
-                        if (keepArm && !Blocked()) keepArm = Apply(null);
-                        for (int which = Gpu; which <= Xbar; which++)
-                            if (keepFixed[which] && !Blocked()) keepFixed[which] = ApplyFixed(which, null);
-                        holding = PowerWatch.Hold || passHeld;
-                        stale = Stale();
-                        if (stale || holding)
+                        string off = OffTarget();
+                        if (off == null) offChecks = 0;
+                        else if (++offChecks <= SettleChecks())
                         {
-                            keepArm = wasArm;
-                            keepFixed[Gpu] = wasGpu;
-                            keepFixed[Xbar] = wasXbar;
-                            target = wasTarget;
+                            if (offChecks == 1)
+                                Debug.Log("CLOCK off target: " + off + "; setting in " + PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) +
+                                          " s unless the app is suspended (a resume resets them)");
                         }
-                    }
-                    if (stale)
-                    {
-                        sitOut = SettleWaits();
-                        PowerWatch.Resumed();
-                        Debug.Log("CLOCK check cut by a suspend at " + PowerWatch.Now() + ": no clock set for " +
-                                  PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) + " s");
-                        held = true;
-                    }
-                    else if (holding) held = true;  // a resume during the check: "hold over" again after it
-                    else
-                    {
-                        held = false;
-                        // After the sets, so its clock reads and a slow log write delay no set.
-                        if (firstAfterHold) Debug.Log("CLOCK hold over at " + PowerWatch.Now() + ": checked, clocks now " + (Describe() ?? "?") + " MHz (arm/gpu/bus/xbar)");
+                        else
+                        {
+                            offChecks = 0;
+                            if (keepArm) keepArm = Apply(null);
+                            for (int which = Gpu; which <= Xbar; which++)
+                                if (keepFixed[which]) keepFixed[which] = ApplyFixed(which, null);
+                        }
                     }
                     failing = null;
                 }
                 catch (Exception exception)
                 {
-                    // Skipped; the next pass tries again. A check that failed across a wake starts a hold.
-                    if (Stale())
-                    {
-                        sitOut = SettleWaits();
-                        PowerWatch.Resumed();
-                        held = true;
-                    }
+                    // Skipped; the next pass tries again.
+                    offChecks = 0;
                     string type = exception.GetType().Name;
                     if (type != failing)
                     {
-                        try { Debug.Log("CLOCK check failed at " + PowerWatch.Now() + " (" + type + ": " + exception.Message + "); trying again every 2 s"); }
+                        try { Debug.Log("CLOCK check failed (" + type + ": " + exception.Message + "); trying again every 2 s"); }
                         catch (Exception) { }
                     }
                     failing = type;
@@ -275,7 +224,7 @@ namespace CrowCompat
                     if (why != null) Debug.Log("CLOCK " + why + ": " + Names[which] + " " + before + " MHz, target " + goal);
                     return true;
                 }
-                if (Blocked()) return true;  // suspended or resumed since the check began: no set now (Keep holds)
+                if (Blocked()) return true;  // a resume or refocus since the check began: no set now (Keep holds)
                 int result = SetFixed(which, goal);
                 int after = GetFixed(which);
                 Debug.Log("CLOCK " + (why ?? "reset") + ": " + Names[which] + " " + before + " -> " + after + " MHz (target " + goal
@@ -376,7 +325,7 @@ namespace CrowCompat
                     if (why != null) Debug.Log("CLOCK " + why + ": ARM " + before + " MHz, target " + target);
                     return true;
                 }
-                if (Blocked()) return true;  // suspended or resumed since the check began: no set now (Keep holds)
+                if (Blocked()) return true;  // a resume or refocus since the check began: no set now (Keep holds)
                 int result = CrowClockSetArm(target);
                 int after = CrowClockGetArm();
                 Debug.Log("CLOCK " + (why ?? "reset") + ": ARM " + before + " -> " + after + " MHz (target " + target

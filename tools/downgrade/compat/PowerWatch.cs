@@ -1,86 +1,60 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
-using System.Threading;
 using UnityEngine;
+using Debug = UnityEngine.Debug;
 
 // Sleep and resume on the PS Vita (docs/vita.md, Sleep and resume). The system suspends the whole app when the
-// power button is pressed and resumes it on wake. Unity 2018.2 sends no OnApplicationPause and no focus off before
-// the sleep, only OnApplicationFocus(true) after the wake, so a wake can only be seen after it. This logs what the
-// app sees of it, so a log pulled after a hang says how far the resume got:
-//   CROW_POWER pause on|off, focus on|off       Unity's OnApplicationPause / OnApplicationFocus, with the wall clock
-//   CROW_POWER thread back after <s> s          the CrowPower thread (managed calls only: the wall clock and
-//                                               Thread.Sleep) saw the wall clock jump: the app's threads run again
-//   CROW_POWER main thread back after <s> s     the main thread's first frame after a jump of the wall clock (also a
-//                                               long loading frame: the line gives realtimeSinceStartup's step too)
-// It also tells Clock's keeper when to leave the system's power service alone (Hold): while the app is paused or
-// unfocused, and for Settle seconds after it is resumed, refocused, or any of these watchers (the CrowPower thread,
-// the main thread, the keeper itself) sees the wall clock jump. The system restores its own clocks on resume. In
-// Mother Russia Bleeds' port, a scePowerSet*ClockFrequency call from the same keeper in the middle of that was the
-// likely cause of a hang of the whole console after a wake (the game, Settings and Wi-Fi).
+// power button is pressed and resumes it on wake. In Mother Russia Bleeds' port, the same clock keeper as Clock.cs's
+// setting the clocks (scePowerSet*ClockFrequency) while the system was still restoring its power state was the likely
+// cause of a hang of the whole console after a wake (the game, Settings and Wi-Fi).
+// Unity 2018.2 on the PS Vita sends no OnApplicationPause and no focus off before a sleep, only OnApplicationFocus(true)
+// after the wake. And this player has no clock that runs on through a sleep: DateTime.Now and UtcNow say 1 January
+// 1601 (IL2CPP leaves GetSystemTimeAsFileTime unimplemented, Saves.cs), and the process's time (Stopwatch, Thread.Sleep,
+// realtimeSinceStartup) stands still while the console sleeps. So a sleep can't be measured, only Unity's events seen:
+//   CROW_POWER pause on|off, focus on|off    Unity's OnApplicationPause / OnApplicationFocus (t=realtimeSinceStartup)
+// Hold, which Clock's keeper tests before it sets a clock: true while the app is paused or unfocused, and for Settle
+// seconds after it is resumed or refocused. Settle is counted on a Stopwatch from that event, which comes after the
+// wake, when the process's time runs again. The keeper's own guard for the moments before Unity's event is in Clock.cs.
 //   -crow-clock-settle <s>   the wait after a resume before the keeper sets the clocks again (default 5)
-//   -crow-power-log off      no CROW_POWER lines (the watching and the hold stay)
+//   -crow-power-log off      no CROW_POWER lines (the hold stays)
 // Started from Diag.Install, before Clock. Off the PS Vita: nothing.
 // Part of CrowCompat; see Compat2018.cs.
 namespace CrowCompat
 {
     public class PowerWatch : MonoBehaviour
     {
-        // A jump of the wall clock this much past the thread's or frame's own wait counts as a suspend.
-        internal const double GapSeconds = 4.0;
         const double DefaultSettle = 5.0;
         const float MaxSettle = 3600f;
 
         static bool started, quiet;
         static volatile bool paused, unfocused;
         static readonly object holdGate = new object();
-        static long holdUntil;  // DateTime.UtcNow ticks; holdGate
-        static long settleTicks = TimeSpan.FromSeconds(DefaultSettle).Ticks;  // holdGate (written once, at Install)
-        DateTime lastFrame;
-        float lastRealtime;
+        static readonly Stopwatch clock = Stopwatch.StartNew();
+        static long resumedAt = -1;  // clock's ticks at the last resume or refocus, -1 before any; holdGate
+        static double settle = DefaultSettle;  // written once, at Install
 
         // The hold after a resume, in seconds.
         internal static double Settle
         {
-            get { lock (holdGate) return TimeSpan.FromTicks(settleTicks).TotalSeconds; }
+            get { return settle; }
         }
 
-        // True while the app is paused or unfocused, or within Settle seconds of coming back. A deadline more than
-        // Settle ahead means the wall clock stepped back since (a time sync once Wi-Fi is back): the hold starts again
-        // from now, so a step back neither ends it early nor stretches it past Settle.
+        // True while the app is paused or unfocused, or within Settle seconds of being resumed or refocused.
         internal static bool Hold
         {
             get
             {
                 if (paused || unfocused) return true;
                 lock (holdGate)
-                {
-                    long now = DateTime.UtcNow.Ticks;
-                    if (holdUntil - now > settleTicks)
-                    {
-                        holdUntil = now + settleTicks;
-                        return true;
-                    }
-                    return now < holdUntil;
-                }
+                    return resumedAt >= 0 && (clock.ElapsedTicks - resumedAt) < settle * Stopwatch.Frequency;
             }
         }
 
-        // Starts (or restarts) the Settle seconds after a resume, from now. Hold and Resumed read the clock and the
-        // deadline and write it as one step under holdGate (they run a few times a second at most), so no two of them
-        // interleave: a later call always reads a later clock, unless the clock stepped back, and then Settle from now
-        // is the hold wanted.
-        // A suspend can still freeze a caller between its clock read and the write, leaving a deadline already past
-        // after the wake. Clock's keeper doesn't rely on this deadline for wakes it saw itself (it counts its own waits),
-        // and tests its check's age after any wait for this lock.
+        // Starts (or restarts) the Settle seconds after a resume or refocus.
         internal static void Resumed()
         {
-            lock (holdGate) holdUntil = DateTime.UtcNow.Ticks + settleTicks;
-        }
-
-        // The time of day, for the lines (the wall clock is what jumps over a sleep).
-        internal static string Now()
-        {
-            return DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
+            lock (holdGate) resumedAt = clock.ElapsedTicks;
         }
 
         static void Line(string text)
@@ -93,75 +67,35 @@ namespace CrowCompat
             if (Application.platform != RuntimePlatform.PSP2 || started) return;
             started = true;
             string[] args = ProbeFiles.Args;
-            float settle = CrowFlags.Number(args, "-crow-clock-settle", (float)DefaultSettle);
-            if (!(settle >= 0f && settle <= MaxSettle))  // NaN fails both
+            float value = CrowFlags.Number(args, "-crow-clock-settle", (float)DefaultSettle);
+            if (!(value >= 0f && value <= MaxSettle))  // NaN fails both
             {
                 Debug.Log("CROW_POWER -crow-clock-settle takes seconds, 0 to " + MaxSettle + "; " + DefaultSettle + " kept");
-                settle = (float)DefaultSettle;
+                value = (float)DefaultSettle;
             }
-            lock (holdGate) settleTicks = TimeSpan.FromSeconds(settle).Ticks;
+            settle = value;
             quiet = CrowFlags.Value(args, "-crow-power-log") == "off";
             var host = new GameObject("CrowPowerWatch");
             host.hideFlags = HideFlags.HideAndDontSave;
             DontDestroyOnLoad(host);
             host.AddComponent<PowerWatch>();
-            new Thread(Watch) { IsBackground = true, Name = "CrowPower" }.Start();
-            Line("CROW_POWER watching at " + Now() + " (clock settle " + settle.ToString("F1", CultureInfo.InvariantCulture) + " s)");
-        }
-
-        static void Watch()
-        {
-            DateTime last = DateTime.UtcNow;
-            while (true)
-            {
-                try
-                {
-                    Thread.Sleep(1000);
-                    DateTime now = DateTime.UtcNow;
-                    double gap = (now - last).TotalSeconds - 1.0;
-                    last = now;
-                    if (gap < GapSeconds) continue;
-                    Resumed();
-                    Line("CROW_POWER thread back after " + gap.ToString("F1", CultureInfo.InvariantCulture) + " s at " + Now());
-                }
-                catch (Exception)
-                {
-                    // A log line that failed: the watching goes on.
-                }
-            }
-        }
-
-        void Start()
-        {
-            lastFrame = DateTime.UtcNow;
-            lastRealtime = Time.realtimeSinceStartup;
-        }
-
-        void Update()
-        {
-            DateTime now = DateTime.UtcNow;
-            double gap = (now - lastFrame).TotalSeconds;
-            float realtime = Time.realtimeSinceStartup, step = realtime - lastRealtime;
-            lastFrame = now;
-            lastRealtime = realtime;
-            if (gap < GapSeconds) return;
-            if (gap > step + GapSeconds) Resumed();  // not a long loading frame: the wall clock ran on without the app
-            Line("CROW_POWER main thread back after " + gap.ToString("F1", CultureInfo.InvariantCulture) + " s at " + Now() + " (frame " +
-                 Time.frameCount + ", realtimeSinceStartup +" + step.ToString("F1", CultureInfo.InvariantCulture) + " s)");
+            Line("CROW_POWER watching (clock settle " + settle.ToString("F1", CultureInfo.InvariantCulture) + " s)");
         }
 
         void OnApplicationPause(bool pause)
         {
             if (!pause) Resumed();  // before the flag clears, so Hold never reads false in between
             paused = pause;
-            Line("CROW_POWER pause " + (pause ? "on" : "off") + " at " + Now() + " (t=" + Time.realtimeSinceStartup.ToString("F1", CultureInfo.InvariantCulture) + ")");
+            Line("CROW_POWER pause " + (pause ? "on" : "off") + " (t=" + Time.realtimeSinceStartup.ToString("F1", CultureInfo.InvariantCulture) +
+                 ", frame " + Time.frameCount + ")");
         }
 
         void OnApplicationFocus(bool focus)
         {
             if (focus) Resumed();  // before the flag clears, so Hold never reads false in between
             unfocused = !focus;
-            Line("CROW_POWER focus " + (focus ? "on" : "off") + " at " + Now() + " (t=" + Time.realtimeSinceStartup.ToString("F1", CultureInfo.InvariantCulture) + ")");
+            Line("CROW_POWER focus " + (focus ? "on" : "off") + " (t=" + Time.realtimeSinceStartup.ToString("F1", CultureInfo.InvariantCulture) +
+                 ", frame " + Time.frameCount + ")");
         }
     }
 }
