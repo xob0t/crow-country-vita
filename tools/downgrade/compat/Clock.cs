@@ -110,12 +110,13 @@ namespace CrowCompat
         // The keeper's 2 s wait this much late (by the wall clock) counts as a wake, and a check that has taken this
         // long since its wait ended makes no set (Stale). A false one costs a hold of -crow-clock-settle seconds.
         const double KeeperGap = 1.0;
+        const int WaitMs = 2000;
 
         // When the keeper's current check started (UtcNow ticks; 0 before the first).
         static long checkStarted;
 
         // On the keeper's thread: its current check started over KeeperGap ago by the wall clock, so the app was
-        // suspended part way through it (or the check waited that long for the gate). The main thread's sets (start,
+        // suspended part way through it (or the check waited that long for a lock). The main thread's sets (start,
         // the cycles' changes) aren't checked.
         static bool Stale()
         {
@@ -124,33 +125,55 @@ namespace CrowCompat
             return started != 0 && DateTime.UtcNow.Ticks - started > TimeSpan.FromSeconds(KeeperGap).Ticks;
         }
 
-        // On the keeper's thread, just before a set: the check is stale, or a hold began since it started (Unity's
-        // focus event, or a watcher, while the keeper waited for the gate or read a clock).
+        // On the keeper's thread, just before a set: a hold began since the check started (Unity's focus event, or a
+        // watcher), or the check is stale. The stale test comes last, so a wait for PowerWatch's lock that spanned a
+        // suspend (its holder frozen part way through Resumed, which can then leave an expired deadline) is seen.
         static bool Blocked()
         {
-            return Thread.CurrentThread == keeper && (Stale() || PowerWatch.Hold);
+            if (Thread.CurrentThread != keeper) return false;
+            bool hold = PowerWatch.Hold;
+            return hold || Stale();
+        }
+
+        // The waits the keeper sits out after a wake it saw itself: Settle seconds of its own 2 s waits, counted
+        // rather than read off the wall clock, so a deadline that a suspend made stale can't shorten them.
+        static int SettleWaits()
+        {
+            return (int)Math.Ceiling(PowerWatch.Settle * 1000.0 / WaitMs);
         }
 
         static void Keep()
         {
             bool held = false;
+            int sitOut = 0;
             string failing = null;  // the exception type of the checks failing in a row, null while they work
+            long last = DateTime.UtcNow.Ticks;
             while (true)
             {
-                DateTime last = DateTime.UtcNow;  // the wait alone is measured, not the pass before it
-                Thread.Sleep(2000);
-                // Stamped before anything that can block (the hold test, the gate), so a suspend in any of it is seen.
-                DateTime now = DateTime.UtcNow;
-                Interlocked.Exchange(ref checkStarted, now.Ticks);
-                double gap = (now - last).TotalSeconds - 2.0;
+                Thread.Sleep(WaitMs);
+                // Stamped before anything that can block (the hold test, the gates), so a suspend in any of it is seen
+                // by Stale; the next wait's gap is measured from this same stamp, so a suspend anywhere after it in this
+                // pass (past the last Stale test, in a log line) is seen by the next gap. Every moment is covered by one
+                // or the other. A pass that itself takes over a second (a -crow-log-sync write to a slow card) then
+                // counts as a wake: a false hold, which only delays the clocks.
+                long now = DateTime.UtcNow.Ticks;
+                Interlocked.Exchange(ref checkStarted, now);
+                double gap = (now - last) / (double)TimeSpan.TicksPerSecond - WaitMs / 1000.0;
+                last = now;
                 try
                 {
                     if (gap >= KeeperGap)
                     {
+                        sitOut = SettleWaits();
                         PowerWatch.Resumed();
                         Debug.Log("CLOCK keeper back after " + gap.ToString("F1", CultureInfo.InvariantCulture) + " s at " + PowerWatch.Now() +
                                   ": no clock set for " + PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) + " s");
                         held = true;
+                        continue;
+                    }
+                    if (sitOut > 0)
+                    {
+                        sitOut--;
                         continue;
                     }
                     if (PowerWatch.Hold)
@@ -163,14 +186,15 @@ namespace CrowCompat
                     lock (gate)
                     {
                         // A clock the system refused, or that read back wrong, while a suspend or resume cut in stays
-                        // kept at its target: the pass's verdict is taken once, here, and used for everything after it.
+                        // kept at its target: the pass's verdict is taken once, here (the stale test last), and used
+                        // for everything after it.
                         bool wasArm = keepArm, wasGpu = keepFixed[Gpu], wasXbar = keepFixed[Xbar];
                         int wasTarget = target;
                         if (keepArm && !Blocked()) keepArm = Apply(null);
                         for (int which = Gpu; which <= Xbar; which++)
                             if (keepFixed[which] && !Blocked()) keepFixed[which] = ApplyFixed(which, null);
+                        holding = PowerWatch.Hold;
                         stale = Stale();
-                        holding = !stale && PowerWatch.Hold;
                         if (stale || holding)
                         {
                             keepArm = wasArm;
@@ -181,6 +205,7 @@ namespace CrowCompat
                     }
                     if (stale)
                     {
+                        sitOut = SettleWaits();
                         PowerWatch.Resumed();
                         Debug.Log("CLOCK check cut by a suspend at " + PowerWatch.Now() + ": no clock set for " +
                                   PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) + " s");
@@ -200,6 +225,7 @@ namespace CrowCompat
                     // Skipped; the next pass tries again. A check that failed across a wake starts a hold.
                     if (Stale())
                     {
+                        sitOut = SettleWaits();
                         PowerWatch.Resumed();
                         held = true;
                     }

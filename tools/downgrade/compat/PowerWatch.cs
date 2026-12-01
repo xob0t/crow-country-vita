@@ -69,6 +69,9 @@ namespace CrowCompat
         // deadline and write it as one step under holdGate (they run a few times a second at most), so no two of them
         // interleave: a later call always reads a later clock, unless the clock stepped back, and then Settle from now
         // is the hold wanted.
+        // A suspend can still freeze a caller between its clock read and the write, leaving a deadline already past
+        // after the wake. Clock's keeper doesn't rely on this deadline for wakes it saw itself (it counts its own waits),
+        // and tests its check's age after any wait for this lock.
         internal static void Resumed()
         {
             lock (holdGate) holdUntil = DateTime.UtcNow.Ticks + settleTicks;
