@@ -75,6 +75,16 @@ def setting(name):
     return env(name)[0] or ''
 
 
+def powershell_env(**extra):
+    """The environment for Windows PowerShell (powershell.exe), with no PSModulePath. Started from PowerShell 7
+    (pwsh), this process inherits pwsh's PSModulePath, which lists PowerShell 7's modules first; Windows
+    PowerShell then fails to load its own Microsoft.PowerShell.Security and Management modules, so
+    Get-AuthenticodeSignature and Start-Process are missing (issue #14). Without the variable it builds its
+    default module path."""
+    environment = {key: value for key, value in os.environ.items() if key.upper() != 'PSMODULEPATH'}
+    return {**environment, **extra}
+
+
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / 'tools'
 EXTERNAL = TOOLS / 'external'
