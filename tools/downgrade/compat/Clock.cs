@@ -159,29 +159,34 @@ namespace CrowCompat
                         held = true;
                         continue;
                     }
-                    bool firstAfterHold = held;
+                    bool firstAfterHold = held, stale, holding;
                     lock (gate)
                     {
-                        // A clock the system refused, or that read back wrong, while a suspend or resume cut in stays kept.
+                        // A clock the system refused, or that read back wrong, while a suspend or resume cut in stays
+                        // kept at its target: the pass's verdict is taken once, here, and used for everything after it.
                         bool wasArm = keepArm, wasGpu = keepFixed[Gpu], wasXbar = keepFixed[Xbar];
+                        int wasTarget = target;
                         if (keepArm && !Blocked()) keepArm = Apply(null);
                         for (int which = Gpu; which <= Xbar; which++)
                             if (keepFixed[which] && !Blocked()) keepFixed[which] = ApplyFixed(which, null);
-                        if (Blocked())
+                        stale = Stale();
+                        holding = !stale && PowerWatch.Hold;
+                        if (stale || holding)
                         {
                             keepArm = wasArm;
                             keepFixed[Gpu] = wasGpu;
                             keepFixed[Xbar] = wasXbar;
+                            target = wasTarget;
                         }
                     }
-                    if (Stale())
+                    if (stale)
                     {
                         PowerWatch.Resumed();
                         Debug.Log("CLOCK check cut by a suspend at " + PowerWatch.Now() + ": no clock set for " +
                                   PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) + " s");
                         held = true;
                     }
-                    else if (PowerWatch.Hold) held = true;  // a resume during the check: "hold over" again after it
+                    else if (holding) held = true;  // a resume during the check: "hold over" again after it
                     else
                     {
                         held = false;

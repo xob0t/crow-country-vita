@@ -61,16 +61,17 @@ namespace CrowCompat
             }
         }
 
-        // Starts (or restarts) the Settle seconds after a resume. It only moves the deadline later, so a watcher that
-        // read the clock before another can't shorten the hold; a deadline more than Settle ahead (the clock stepped
-        // back) is replaced.
+        // Starts (or restarts) the Settle seconds after a resume. It only ever moves the deadline later: the deadline is
+        // read before the clock, so a watcher that stalls in between can't shorten a hold another one set meanwhile (its
+        // CAS fails, and it reads both again). A deadline left far ahead by a clock that stepped back is Hold's to clamp.
         internal static void Resumed()
         {
             long settle = Interlocked.Read(ref settleTicks);
             while (true)
             {
-                long now = DateTime.UtcNow.Ticks, until = Interlocked.Read(ref holdUntil), wanted = now + settle;
-                if (until >= wanted && until - now <= settle) return;
+                long until = Interlocked.Read(ref holdUntil);
+                long wanted = DateTime.UtcNow.Ticks + settle;
+                if (until >= wanted) return;
                 if (Interlocked.CompareExchange(ref holdUntil, wanted, until) == until) return;
             }
         }
