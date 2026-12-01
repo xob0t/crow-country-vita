@@ -108,6 +108,44 @@ A script that finds the log stalled and quits the game at that point leaves a lo
 `vita.py log` sends `nosleep on; screen on` with every read, and `shot` waits until the screen draws again after waking it.
 A script that polls the console another way should send `vita.py do "nosleep on; screen on"` every few seconds, as `fightbench.py` does.
 
+## Sleep and resume
+
+When the power button puts the console to sleep, the system suspends the whole app, and it resumes the app at the wake.
+Mother Russia Bleeds' port has the same clock keeper as this one.
+There, a wake once left the game frozen, the Settings app hung and Wi-Fi gone until a restart.
+The likely cause was the keeper's `scePowerSet*ClockFrequency` call, which came 0 to 2 s after the wake while the system was still restoring its own power state.
+Once, a sleep also froze the keeper part way through a check, and it set the clocks 10 ms before the game had focus again.
+So CrowClock's keeper (`compat/Clock.cs`) has a guard here too (`compat/PowerWatch.cs`).
+
+MRB's guard measures the sleep with the wall clock, but this player has no clock that runs on through a sleep.
+`DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`).
+The process's own time, which `Stopwatch`, `Thread.Sleep` and `realtimeSinceStartup` use, stands still while the console sleeps.
+Unity 2018.2 on the PS Vita sends no `OnApplicationPause` and no focus off before a sleep, only `OnApplicationFocus(true)` after the wake.
+So the guard works from what it can see:
+
+- The keeper makes no clock set while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of Unity's resume or focus event. The settle time is counted on a `Stopwatch` from that event, which comes after the wake, when the process's time runs again. The keeper tests the hold again just before each set.
+- A clock the keeper finds off target is set only once it has read the same off value for the settle time in the keeper's own checks, every 2 s. Each clock waits on its own. A reading that changes starts its wait again, and each set first checks that the clock still reads what the wait was counted on. A resume is when the system puts its own clocks back, and so when the keeper would set them. This covers the moments after a wake before Unity's focus event, which the keeper can't otherwise tell from any other moment. A change of clock is put right 6 to 8 s after it happens instead of within 2, and after a resume, 6 to 8 s after the hold ends.
+- A set the keeper makes that doesn't take, such as one whose read-back a suspend got in the way of, counts as a failure. The keeper stops keeping that clock only after 3 in a row. A new target from `-crow-cycle` starts the count again.
+- The keeper still reads the clocks every 2 s, the moments after a wake included. MRB's diagnostic build read them 1.2 s after a wake, before its fix, and woke normally.
+- A suspend between the keeper's last test and the system call itself can't be ruled out from C#. The native plugin is unchanged.
+- Not covered: the clock sets at startup and from `-crow-cycle`'s `gpu=`, `cpumhz=` and `xbarmhz=` run on the main thread and don't wait for a hold. `-crow-cycle` is a measurement flag.
+- A check that throws is skipped and logged as `CLOCK check failed`, again only when the exception type changes, and the keeper goes on. Before this, an exception ended the keeper thread.
+
+The log shows what the app saw:
+
+- `CROW_POWER watching` at the start, then `CROW_POWER pause on|off` and `focus on|off` with `realtimeSinceStartup` and the frame.
+- The keeper's `CLOCK held` and `hold over`, `CLOCK off target: ... setting in <s> s` when it first finds a clock off, and `CLOCK reset` when it sets it.
+
+`-crow-power-log off` silences the CROW_POWER lines, and the hold stays.
+
+The log writer (`compat/ProbeFiles.cs`) already reopens the file after a failed write and goes on, so it needed no change.
+A line it can't write in three tries is lost.
+
+No other thread of ours calls the power service.
+`compat/Threads.cs` finds Unity's loading thread, FMOD's mixer and the job workers by polling the kernel's thread list every millisecond.
+That happens only near the start: up to the first area's load for the loading thread, and up to a minute for the others.
+The other background threads read memory or the CPU counters, and most run only with their probe flags.
+
 ## Probe flags
 
 CrowCompat is the compatibility library the pipeline adds to the game.
@@ -332,18 +370,21 @@ Two more keys: `rzone=off|on` switches the scenes' AudioReverbZones, and `lowpas
 | `-crow-cpu-mhz <n>` | The ARM clock to keep. Default 444, the highest an application may set. It only raises the clock, so PSVshell's higher clock is left alone. 0 leaves the power mode's 333. Key `cpumhz=` sets exactly that clock, lower too, at most 444. |
 | `-crow-gpu-mhz <n>` | The GPU clock to keep: 41, 55, 111, 166 or 222. Default 222. 0 leaves the power mode's 166. Key `gpu=`. |
 | `-crow-xbar-mhz <n>` | The GPU crossbar clock to keep, 111 or 166. Default 0, which leaves it as it is. Key `xbarmhz=`. |
+| `-crow-clock-settle <s>` | How long the clock keeper waits after a wake before it sets the clocks again. Default 5. See [Sleep and resume](#sleep-and-resume). |
+| `-crow-power-log off` | No CROW_POWER lines. The keeper's hold after a wake stays. |
 | `-crow-gfx-workers <priority>:<cpus>\|game` | Set Unity's two job workers to that priority and those CPUs once they first run. The priority is decimal, 64 the highest, and the CPUs are digits. Default 64:1, the render thread's priority and CPU. With graphics jobs the workers record the camera's draws. Key `workers=`. |
 | `-crow-loader-cpus <cpus>` | The CPUs of Unity's loading thread. Default 1, away from FMOD's CPU 2. `-` leaves it. |
 | `-crow-load-priority <p>` | The background loading priority for the player's scene: High, Normal, BelowNormal or Low. Default Normal when the loading thread has moved, else High. |
 | `-crow-thread <name>:<priority>:<cpus>` | With `-crow-audio`, set the priority and CPUs of each thread whose name has `<name>`. Write spaces as underscores. Unity's job workers are `Worker_Thread`. Repeatable. |
 
-Code in `compat/Clock.cs`, `compat/Threads.cs` and `compat/Audio.cs`.
+Code in `compat/Clock.cs`, `compat/PowerWatch.cs`, `compat/Threads.cs` and `compat/Audio.cs`.
 
 CrowClock sets the clocks.
 It is a library inside the game package, `Media/Plugins/CrowClock.suprx`, not a system plugin.
 The source is in `tools/downgrade/native/clock`, and `build` and `quickcode` put it in the package.
 By default it sets the CPU to 444 MHz and the GPU to 222 MHz.
 A thread checks the clocks every 2 s and sets them again after a suspend or a power mode change.
+After a wake it waits until the system has settled first ([Sleep and resume](#sleep-and-resume)).
 The CLOCK log lines give the clocks at start and at each change.
 The bus clock is only logged, since an application can't set it.
 CrowClock also reads each thread's CPU time from the kernel for the probes.

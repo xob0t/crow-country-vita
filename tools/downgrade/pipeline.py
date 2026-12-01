@@ -373,6 +373,7 @@ COMPAT_SOURCES = [
             'Particles',
             'SceneSplit',
             'MapPan',
+            'PowerWatch',
             'Clock',
             'Audio',
             'AudioCensus',
