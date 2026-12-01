@@ -19,16 +19,14 @@ You need Windows 10 or 11, Crow Country from Steam or GOG, about 20 GB of free d
 
 ### What the build installs
 
-The build needs Unity's old editor and Sony's PS Vita SDK, so `build.py` installs these on your PC the first time it runs:
+`build.py` builds the PS Vita player with `vitakit.builder` without installing Unity or needing a Unity license (`uv run build.py --unity` builds with the Unity editor instead). The first time it runs, setup puts what the build needs into a shared tools folder (`%LOCALAPPDATA%\vita-port-kit`, reused across ports; `VITA_PORT_KIT_HOME` moves it):
 
-- **Unity 2018.2.19f1** with its PS Vita module, in `%LOCALAPPDATA%\Unity\Editors` (about 4 GB). The editor comes from Unity's servers, and the PS Vita module from a copy on archive.org, because Unity no longer offers it.
-- **A patch to that editor's license check**, made with [unigate](https://github.com/xob0t/unigate), so you don't need a Unity license.
+- **Files extracted from Unity 2018.2.19f1's installers** (the PS Vita player, IL2CPP tools and shaders, without installing the editor).
 - **Sony's PS Vita SDK 3.570**, from archive.org, in `%LOCALAPPDATA%\vita-port-kit\psp2-sdk` (0.6 GB, skipped if `SCE_PSP2_SDK_DIR` or an existing SDK is already on the machine). Setup sets the `SCE_PSP2_SDK_DIR` variable for your user. To use your own copy of the SDK instead, pass `--vita-sdk <archive or folder>`.
-- **The SDK's Target Manager Server and Publishing Tools**, which the editor's PS Vita build runs. Their installers need administrator rights, so Windows asks first. If Publishing Tools needs it, setup also turns on the Windows feature .NET Framework 3.5. Setup sets `SCE_ROOT_DIR` to point at them.
-- **AssetRipper 2.0.0, the .NET 8 SDK, Mono.Cecil and USCSandbox**, shared across ports in `%LOCALAPPDATA%\vita-port-kit` (`VITA_PORT_KIT_HOME` moves it).
+- **AssetRipper 2.0.0, the .NET 8 SDK, Mono.Cecil and USCSandbox**.
 - **Python packages**, in `.venv` inside the extracted folder.
 
-Every download is checked against a pinned hash, and the Unity installers must carry Unity's signature before they run. `uv run tools/setup.py --vita --dry-run` lists what setup would install, and changes nothing. To remove it all later, delete the extracted folder, `%LOCALAPPDATA%\vita-port-kit` and the editor's folder, and uninstall Target Manager Server and Publishing Tools in Windows Settings.
+Every download is checked against a pinned hash, and the Unity installers must carry Unity's signature before anything is extracted from them. `uv run tools/setup.py --vita --dry-run` lists what setup would install, and changes nothing. To remove it all later, delete the extracted folder and `%LOCALAPPDATA%\vita-port-kit`.
 
 ### Steps
 
