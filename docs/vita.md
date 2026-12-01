@@ -116,15 +116,14 @@ The likely cause was the keeper's `scePowerSet*ClockFrequency` call, which came 
 Once, a sleep also froze the keeper part way through a check, and it set the clocks 10 ms before the game had focus again.
 So CrowClock's keeper (`kit:compat/Clock.cs`) has a guard here too (`kit:compat/PowerWatch.cs`).
 
-MRB's guard measures the sleep with the wall clock, but this player has no clock that runs on through a sleep.
-`DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`).
-The process's own time, which `Stopwatch`, `Thread.Sleep` and `realtimeSinceStartup` use, stands still while the console sleeps.
-Unity 2018.2 on the PS Vita sends no `OnApplicationPause` and no focus off before a sleep, only `OnApplicationFocus(true)` after the wake.
-So the guard works from what it can see:
+`DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`), and the process's own time (`Stopwatch`, `Thread.Sleep` and `realtimeSinceStartup`) stands still while the console sleeps.
+Unity 2018.2 on the PS Vita sends no `OnApplicationPause` and no focus off before a sleep, only `OnApplicationFocus(true)` after the wake (and Vita3K sends no focus events).
+So the guard combines Unity's events with the console's real-time clock (`sceRtcGetCurrentTick`):
 
-- The keeper makes no clock set while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of Unity's resume or focus event. The settle time is counted on a `Stopwatch` from that event, which comes after the wake, when the process's time runs again. The keeper tests the hold again just before each set.
-- A clock the keeper finds off target is set only once it has read the same off value for the settle time in the keeper's own checks, every 2 s. Each clock waits on its own. A reading that changes starts its wait again, and each set first checks that the clock still reads what the wait was counted on. A resume is when the system puts its own clocks back, and so when the keeper would set them. This covers the moments after a wake before Unity's focus event, which the keeper can't otherwise tell from any other moment. A change of clock is put right 6 to 8 s after it happens instead of within 2, and after a resume, 6 to 8 s after the hold ends.
-- A set the keeper makes that doesn't take, such as one whose read-back a suspend got in the way of, counts as a failure. The keeper stops keeping that clock only after 3 in a row. A new target from `-crow-cycle` starts the count again.
+- The keeper makes no clock set while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of a resume, refocus or detected RTC wake. The settle time is counted on a `Stopwatch` from that event, when process time runs again.
+- `PowerWatch` watches the RTC from a background thread and from `Update` for wall-clock jumps (or steps back), and increments `PowerWatch.Epoch` whenever any hold begins. Each keeper check stamps `Epoch` and the RTC before reading and tests `Hold`, staleness and `Epoch` again before and after each set, catching a suspend mid-check before Unity's focus event arrives and in Vita3K. If the RTC is unavailable, it falls back to `Stopwatch` and focus/pause events.
+- A clock the keeper finds off target is set only once it has read the same off value for the settle time in the keeper's own checks, every 2 s. Each clock waits on its own. A reading that changes starts its wait again, and each set first checks that the clock still reads what the wait was counted on.
+- A set the keeper makes that doesn't take (when not cut by a hold or suspend) counts as a failure. The keeper stops keeping that clock only after 3 in a row. A new target from `-crow-cycle` starts the count again.
 - The keeper still reads the clocks every 2 s, the moments after a wake included. MRB's diagnostic build read them 1.2 s after a wake, before its fix, and woke normally.
 - A suspend between the keeper's last test and the system call itself can't be ruled out from C#. The native plugin is unchanged.
 - Not covered: the clock sets at startup and from `-crow-cycle`'s `gpu=`, `cpumhz=` and `xbarmhz=` run on the main thread and don't wait for a hold. `-crow-cycle` is a measurement flag.
@@ -132,8 +131,8 @@ So the guard works from what it can see:
 
 The log shows what the app saw:
 
-- `CROW_POWER watching` at the start, then `CROW_POWER pause on|off` and `focus on|off` with `realtimeSinceStartup` and the frame.
-- The keeper's `CLOCK held` and `hold over`, `CLOCK off target: ... setting in <s> s` when it first finds a clock off, and `CLOCK reset` when it sets it.
+- `CROW_POWER watching` at the start, then `CROW_POWER pause on|off`, `focus on|off`, `thread back after <s> s` and `main thread back after <s> s` with the UTC wall time, `realtimeSinceStartup` and the frame.
+- The keeper's `CLOCK keeper back after <s> s`, `CLOCK held`, `hold over`, `check cut by a suspend`, `CLOCK off target: ... setting in <s> s` when it first finds a clock off, and `CLOCK reset` when it sets it.
 
 `-crow-power-log off` silences the CROW_POWER lines, and the hold stays.
 

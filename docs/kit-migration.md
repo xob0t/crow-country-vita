@@ -61,7 +61,7 @@ extra_python_modules = { av = "PyAV" }
 
 ### pyproject.toml
 
-Pins `vitakit` to `https://github.com/xob0t/vita-port-kit` at commit `50dc0dca26a2559b47fbb786d4bf83ce2d143b30` under `[tool.uv.sources]`, keeping only the packages Crow Country's own modules import directly (`av`, `dnfile`, `numpy`, `pillow`, `pycryptodome`, `unitypy`).
+Pins `vitakit` to `https://github.com/xob0t/vita-port-kit` at commit `59ac8d784e1dab85876b0cf9f699247646ab3952` under `[tool.uv.sources]`, keeping only the packages Crow Country's own modules import directly (`av`, `dnfile`, `numpy`, `pillow`, `pycryptodome`, `unitypy`).
 
 ### Shims and modules
 
@@ -202,8 +202,8 @@ class CrowCountry(Pipeline):
 
 ## Notes from applying the guide
 
-- **Kit pin.** `pyproject.toml` pins `vitakit` to `https://github.com/xob0t/vita-port-kit` at `50dc0dca26a2559b47fbb786d4bf83ce2d143b30` (replacing the initial local editable path). To develop against a local kit checkout without editing the pin, pass `--with-editable <kit-path>` to `uv run`.
-- **Clock and PowerWatch (PR #34).** PR #34 (`t3/suspend-clock-hold`) added the Stopwatch-based `PowerWatch.cs` (Unity focus/pause events, no RTC P/Invoke) and updated `Clock.cs` with per-clock settle checks and failure counts. Both were merged into `vita-port-kit`, so Crow Country drops its own `tools/downgrade/compat/Clock.cs` and `PowerWatch.cs` and compiles `kit:compat/PowerWatch.cs` and `kit:compat/Clock.cs` with no `VITAKIT_CLOCK_NO_HOLD` define.
+- **Kit pin.** `pyproject.toml` pins `vitakit` to `https://github.com/xob0t/vita-port-kit` at `59ac8d784e1dab85876b0cf9f699247646ab3952` (replacing the initial local editable path). To develop against a local kit checkout without editing the pin, pass `--with-editable <kit-path>` to `uv run`.
+- **Clock and PowerWatch (PR #34).** PR #34 (`t3/suspend-clock-hold`) added the Stopwatch-based `PowerWatch.cs` and updated `Clock.cs` with per-clock settle checks and failure counts. Both were merged into `vita-port-kit` (and `59ac8d7` adds the `sceRtcGetCurrentTick` RTC wake check and `Epoch` guard on top of the focus/pause hold), so Crow Country drops its own `tools/downgrade/compat/Clock.cs` and `PowerWatch.cs` and compiles `kit:compat/PowerWatch.cs` and `kit:compat/Clock.cs` with no `VITAKIT_CLOCK_NO_HOLD` define.
 - **PyAV (`[doctor] extra_python_modules`).** `vita-port-kit`'s doctor no longer requires `av` by default; `port.toml` adds `[doctor] extra_python_modules = { av = "PyAV" }` for `video_rules.py`.
 - **Shared console lock and `host_fallbacks`.** `vita-device` now uses the kit's shared lock file at `%LOCALAPPDATA%\vita-port-kit\vita-device.lock` (`VITA_DEVICE_LOCK` overrides it) through `tools/downgrade/lock.py`; nothing in this port reads `work/vita-device.lock` directly. `[vita] host_fallbacks = ["DRIFTER_VITA_HOST"]` preserves Crow Country's fallback after `CROW_VITA_HOST` and `VITA_HOST`.
 - **Release ZIP version.** Added `VERSION` (`$Format:%(describe:tags=true,match=v[0-9]*)$`), `VERSION export-subst` in `.gitattributes`, and `fetch-depth: 0` in `.github/workflows/release.yml` so release ZIPs built with `git archive` expand the release tag for `vitakit.version`.
