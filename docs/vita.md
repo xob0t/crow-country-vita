@@ -30,13 +30,12 @@ On the console the app keeps its files in these folders:
 
 ## vita.py
 
-`tools/downgrade/vita.py` drives the installed app at the address in `CROW_VITA_HOST` (or `DRIFTER_VITA_HOST`).
+`tools/downgrade/vita.py` drives the installed app at the address in `CROW_VITA_HOST`, `VITA_HOST`, or `DRIFTER_VITA_HOST`.
 `uv run tools/setup.py --vita-host <address>` sets it.
 
 What each command needs on the console:
 
-- `seed` needs no console.
-- `sync`, `log`, `args`, `files` and `crashes` need only an FTP server on port 1337, VitaShell's or vitacompanion's.
+- `sync`, `seed`, `log`, `args`, `files` and `crashes` need only an FTP server on port 1337, VitaShell's or vitacompanion's.
 - The others need vitacompanion's command server on port 1338. `do`, `install` and `shot` need vitacompanion 1.20 or later, and `perf` 1.33.
 - `install`, `perf` and `shot` use commands the released vitacompanion lacks. Without them they stop with a message.
 
@@ -52,7 +51,7 @@ uv run tools/downgrade/vita.py crashes --pull           # the newest crash dump,
 
 | Command | Effect |
 | --- | --- |
-| `sync [--build dir]` | Upload the files that changed since the last sync into `ux0:app/CROW00001`. It quits a running game first, since replacing files under it crashes it. |
+| `sync [--build dir]` | Upload the files that changed since the last sync into `ux0:app/CROW00001` (tracked in `ux0:app/CROW00001/crow-sync.json` on the console). It quits a running game first, since replacing files under it crashes it. |
 | `seed --build dir` | Record a build as installed, from its VPK say, without uploading. The next sync then sends only the differences. |
 | `install [--build dir]` | Package the build as a VPK and stream it to the installer. This also applies `param.sfo` changes. |
 | `launch`, `quit`, `run` | Start the game, quit all apps, or quit, sync and launch. |
@@ -72,7 +71,7 @@ uv run tools/downgrade/vita.py crashes --pull           # the newest crash dump,
 
 When several jobs share the console, take the `vita-device` lock first with `tools/downgrade/lock.py`.
 A person at the console holds it as `user: <purpose>`.
-These commands refuse while someone else holds it: `sync`, `install`, `launch`, `quit`, `run`, `do`, `reboot` and `args`.
+These commands refuse while someone else holds it: `sync`, `seed`, `install`, `launch`, `quit`, `run`, `do`, `reboot` and `args`.
 Run them inside `lock.py run vita-device ...`, or set `CROW_HOLDER=<your holder name>` after `lock.py take`.
 
 `sync`, `install` and `seed` read the build folder under the `vita-build` lock, so a `build` or `quickcode` can't rewrite the files while they go out.
@@ -115,17 +114,16 @@ Mother Russia Bleeds' port has the same clock keeper as this one.
 There, a wake once left the game frozen, the Settings app hung and Wi-Fi gone until a restart.
 The likely cause was the keeper's `scePowerSet*ClockFrequency` call, which came 0 to 2 s after the wake while the system was still restoring its own power state.
 Once, a sleep also froze the keeper part way through a check, and it set the clocks 10 ms before the game had focus again.
-So CrowClock's keeper (`compat/Clock.cs`) has a guard here too (`compat/PowerWatch.cs`).
+So CrowClock's keeper (`kit:compat/Clock.cs`) has a guard here too (`kit:compat/PowerWatch.cs`).
 
-MRB's guard measures the sleep with the wall clock, but this player has no clock that runs on through a sleep.
-`DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`).
-The process's own time, which `Stopwatch`, `Thread.Sleep` and `realtimeSinceStartup` use, stands still while the console sleeps.
-Unity 2018.2 on the PS Vita sends no `OnApplicationPause` and no focus off before a sleep, only `OnApplicationFocus(true)` after the wake.
-So the guard works from what it can see:
+`DateTime.Now` and `UtcNow` say 1 January 1601, since IL2CPP leaves the PS Vita's system time unimplemented (`compat/Saves.cs`), and the process's own time (`Stopwatch`, `Thread.Sleep` and `realtimeSinceStartup`) stands still while the console sleeps.
+Unity 2018.2 on the PS Vita sends no `OnApplicationPause` and no focus off before a sleep, only `OnApplicationFocus(true)` after the wake (and Vita3K sends no focus events).
+So the guard combines Unity's events with the console's real-time clock (`sceRtcGetCurrentTick`):
 
-- The keeper makes no clock set while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of Unity's resume or focus event. The settle time is counted on a `Stopwatch` from that event, which comes after the wake, when the process's time runs again. The keeper tests the hold again just before each set.
-- A clock the keeper finds off target is set only once it has read the same off value for the settle time in the keeper's own checks, every 2 s. Each clock waits on its own. A reading that changes starts its wait again, and each set first checks that the clock still reads what the wait was counted on. A resume is when the system puts its own clocks back, and so when the keeper would set them. This covers the moments after a wake before Unity's focus event, which the keeper can't otherwise tell from any other moment. A change of clock is put right 6 to 8 s after it happens instead of within 2, and after a resume, 6 to 8 s after the hold ends.
-- A set the keeper makes that doesn't take, such as one whose read-back a suspend got in the way of, counts as a failure. The keeper stops keeping that clock only after 3 in a row. A new target from `-crow-cycle` starts the count again.
+- The keeper makes no clock set while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of a resume, refocus or detected RTC wake. The settle time is counted on a `Stopwatch` from that event, when process time runs again.
+- `PowerWatch` watches the RTC from a background thread and from `Update` for wall-clock jumps (or steps back), and increments `PowerWatch.Epoch` whenever any hold begins. Each keeper check stamps `Epoch` and the RTC before reading and tests `Hold`, staleness and `Epoch` again before and after each set, catching a suspend mid-check before Unity's focus event arrives and in Vita3K. If the RTC is unavailable, it falls back to `Stopwatch` and focus/pause events.
+- A clock the keeper finds off target is set only once it has read the same off value for the settle time in the keeper's own checks, every 2 s. Each clock waits on its own. A reading that changes starts its wait again, and each set first checks that the clock still reads what the wait was counted on.
+- A set the keeper makes that doesn't take (when not cut by a hold or suspend) counts as a failure. The keeper stops keeping that clock only after 3 in a row. A new target from `-crow-cycle` starts the count again.
 - The keeper still reads the clocks every 2 s, the moments after a wake included. MRB's diagnostic build read them 1.2 s after a wake, before its fix, and woke normally.
 - A suspend between the keeper's last test and the system call itself can't be ruled out from C#. The native plugin is unchanged.
 - Not covered: the clock sets at startup and from `-crow-cycle`'s `gpu=`, `cpumhz=` and `xbarmhz=` run on the main thread and don't wait for a hold. `-crow-cycle` is a measurement flag.
@@ -133,8 +131,8 @@ So the guard works from what it can see:
 
 The log shows what the app saw:
 
-- `CROW_POWER watching` at the start, then `CROW_POWER pause on|off` and `focus on|off` with `realtimeSinceStartup` and the frame.
-- The keeper's `CLOCK held` and `hold over`, `CLOCK off target: ... setting in <s> s` when it first finds a clock off, and `CLOCK reset` when it sets it.
+- `CROW_POWER watching` at the start, then `CROW_POWER pause on|off`, `focus on|off`, `thread back after <s> s` and `main thread back after <s> s` with the UTC wall time, `realtimeSinceStartup` and the frame.
+- The keeper's `CLOCK keeper back after <s> s`, `CLOCK held`, `hold over`, `check cut by a suspend`, `CLOCK off target: ... setting in <s> s` when it first finds a clock off, and `CLOCK reset` when it sets it.
 
 `-crow-power-log off` silences the CROW_POWER lines, and the hold stays.
 
@@ -180,7 +178,7 @@ The header comment of each source file in `tools/downgrade/compat` describes its
 | `-crow-video-log` | Log each playing video's clip, frame and time every second. |
 | `-crow-log-sync` | Write the log on the thread that logs instead of on the log's own thread. A write to the memory card can take a second. CROW_LOG_SLOW marks writes of 150 ms or more. |
 
-Code in `compat/Diag.cs`, `compat/Fight.cs`, `compat/InputProbe.cs`, `compat/Window.cs`, `compat/Video.cs` and `compat/ProbeFiles.cs`.
+Code in `compat/Diag.cs`, `compat/Fight.cs`, `compat/InputProbe.cs`, `kit:compat/Window.cs`, `compat/Video.cs` and `compat/ProbeFiles.cs`.
 
 ### Frame timing and dumps
 
@@ -377,11 +375,11 @@ Two more keys: `rzone=off|on` switches the scenes' AudioReverbZones, and `lowpas
 | `-crow-load-priority <p>` | The background loading priority for the player's scene: High, Normal, BelowNormal or Low. Default Normal when the loading thread has moved, else High. |
 | `-crow-thread <name>:<priority>:<cpus>` | With `-crow-audio`, set the priority and CPUs of each thread whose name has `<name>`. Write spaces as underscores. Unity's job workers are `Worker_Thread`. Repeatable. |
 
-Code in `compat/Clock.cs`, `compat/PowerWatch.cs`, `compat/Threads.cs` and `compat/Audio.cs`.
+Code in `kit:compat/Clock.cs`, `kit:compat/PowerWatch.cs`, `compat/Threads.cs` and `compat/Audio.cs`.
 
 CrowClock sets the clocks.
 It is a library inside the game package, `Media/Plugins/CrowClock.suprx`, not a system plugin.
-The source is in `tools/downgrade/native/clock`, and `build` and `quickcode` put it in the package.
+The source is in `vita-port-kit`'s `native/clock` (rendered with Crow Country's names into `work/native/clock`), and `build` and `quickcode` put it in the package.
 By default it sets the CPU to 444 MHz and the GPU to 222 MHz.
 A thread checks the clocks every 2 s and sets them again after a suspend or a power mode change.
 After a wake it waits until the system has settled first ([Sleep and resume](#sleep-and-resume)).
@@ -647,7 +645,7 @@ The history is in [status-log.md](status-log.md), in the entries Pool's boss fig
 When the player crashes, the console writes a dump to `ux0:data`.
 `vita.py crashes` lists the dumps.
 `vita.py crashes --pull` fetches the newest into `artifacts/vita/` and prints the crashed thread's call chain.
-It reads the dump with [vita-parse-core](https://github.com/xyzz/vita-parse-core), which it downloads into `tools/external` on first use.
+It reads the dump with [vita-parse-core](https://github.com/xyzz/vita-parse-core), which it downloads into `%LOCALAPPDATA%\vita-port-kit` on first use.
 Names come from the SDK's `psp2bin` and the build's `SymbolFiles`.
 `--thread main` prints the main thread instead, and `--dump FILE` reads a dump already on the PC.
 

@@ -177,8 +177,22 @@ def flags_for(mode, args, run):
     return flags + list(args.extra)
 
 
+def vita_quit(vita):
+    """Quit the game before a run or at cleanup. vita.quit_game() returns (None, message) and quits
+    nothing when vitacompanion lacks perf or perf can't tell which app runs; fall back to
+    vita.quit_all() so runs still work on the released vitacompanion."""
+    stopped, message = vita.quit_game()
+    if stopped is not None:
+        return stopped, message
+    print(f'  {message}; falling back to quit all')
+    reply = vita.quit_all()
+    if reply:
+        print(f'  quit all: {reply}')
+    return True, reply
+
+
 def vita_runs(args):
-    import vita
+    from vitakit.downgrade import vita
 
     tag_dir = OUT / args.tag
     tag_dir.mkdir(parents=True, exist_ok=True)
@@ -190,7 +204,7 @@ def vita_runs(args):
         logs.extend(vita_run(vita, mode, run, args, tag_dir) for mode in args.modes for run in range(1, args.runs + 1))
     finally:
         # Whatever happened: the game closed and the flags cleared, so the next launch is the game's own.
-        for step, clean in (('quit', vita.quit_game), ('args', lambda: vita.set_args([]))):
+        for step, clean in (('quit', lambda: vita_quit(vita)), ('args', lambda: vita.set_args([]))):
             try:
                 clean()
             except Exception as error:  # noqa: BLE001 - the cleanup goes on whatever failed
@@ -202,7 +216,7 @@ def vita_runs(args):
 def vita_run(vita, mode, run, args, tag_dir):
     flags = flags_for(mode, args, run)
     print(f'--- {mode} run {run}: {vita.args_line(flags)}')
-    vita.quit_game()
+    vita_quit(vita)
     vita.set_args(flags)
     vita.launch_game()
     started = time.time()
@@ -270,7 +284,7 @@ def pc_player(build: Path):
     """A copy of the Windows build (hard links, so it costs nothing) whose CrowCompat.dll is the one
     compiled from today's sources (Mono builds), so the benchmark runs without a new build. Steam's
     steam_api library and steam_appid.txt are left out (the build's Steam wrappers are stubs anyway)."""
-    import run_player
+    from vitakit.downgrade import run_player
 
     exe = run_player.player_copy(build, PC_COPY)  # made again every time: its CrowCompat.dll changes
     managed = PC_COPY / 'CrowCountry_Data' / 'Managed' / 'CrowCompat.dll'
@@ -282,8 +296,10 @@ def pc_player(build: Path):
 
         compat = WORK / 'fightbench' / 'compat' / 'CrowCompat.dll'
         compat.parent.mkdir(parents=True, exist_ok=True)
+        crow = pipeline.PIPELINE
+        sources = [pipeline.source(name) for name in crow.compat_parts]
         with contextlib.redirect_stdout(io.StringIO()):  # csc's command line
-            pipeline.engine_library(TARGET, compat, pipeline.COMPAT_SOURCES, pipeline.COMPAT_MODULES)
+            crow.engine_library(TARGET, compat, sources, crow.compat_modules, crow.compat_defines)
         managed.unlink()
         shutil.copy2(compat, managed)
         print(f'player copy {PC_COPY} with {compat}')
@@ -293,7 +309,7 @@ def pc_player(build: Path):
 
 
 def pc_runs(args):
-    import run_player
+    from vitakit.downgrade import run_player
 
     tag_dir = OUT / args.tag
     tag_dir.mkdir(parents=True, exist_ok=True)
@@ -380,7 +396,7 @@ def main():
 
     if args.target == 'vita':
         args.build = args.build or VITA_BUILD
-        import lock
+        from vitakit.downgrade import lock
 
         # Any run this process is in, or CROW_HOLDER naming the holder (lock.ours).
         if not lock.ours('vita-device'):

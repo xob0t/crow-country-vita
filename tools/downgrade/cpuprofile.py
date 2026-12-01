@@ -343,7 +343,7 @@ COPY = WORK / 'cpuprofile' / 'player'
 def prepare_player(build: Path):
     """A hard-linked copy of the IL2CPP build (nothing copied twice), without Steam's files (run_player's
     player_copy); refreshed when the build's GameAssembly.dll changes."""
-    import run_player
+    from vitakit.downgrade import run_player
 
     if not (build / 'GameAssembly.dll').exists():
         sys.exit(f'No IL2CPP player in {build}: pipeline.py build --platform windows --backend il2cpp')
@@ -353,7 +353,7 @@ def prepare_player(build: Path):
 def run(args, flags):
     """The player runs through run_player.py (a desktop of its own, windowed, muted); once it runs, the
     duty cycle and the sampler attach to it, and the main thread's stack is sampled in each off slice."""
-    import run_player
+    from vitakit.downgrade import run_player
 
     exe = prepare_player(args.build.resolve())
     out = (OUT / args.tag).resolve()

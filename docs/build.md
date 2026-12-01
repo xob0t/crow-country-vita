@@ -3,7 +3,7 @@
 The pipeline turns your copy of Crow Country into a Unity 2018.2 project, and the Unity editor builds a PS Vita app or a Windows player from it. The pipeline only reads the game. It writes the export and the Unity projects to `work/`, the players and the VPK to `builds/`, and the logs to `artifacts/`.
 
 You need Windows 10 or 11 on x64, and Crow Country from Steam or GOG.
-Keep the repository in a short folder such as `C:\crow`. With uv installed, the short version is:
+With uv installed, the short version is:
 
 ```powershell
 uv run build.py                 # the PS Vita app: builds/crow-2018.2.19f1-vita.vpk
@@ -41,7 +41,7 @@ You can run setup again at any time. It installs what is missing and skips the r
 
 - Runs `uv sync` for the Python packages.
 - Installs the Unity 2018.2.19f1 editor into `%LOCALAPPDATA%\Unity\Editors\2018.2.19f1`, with the Windows IL2CPP module for `--il2cpp` and the PS Vita module for `--vita`.
-- Downloads AssetRipper 2.0.0 into `tools/external/assetripper-2.0.0`, the .NET 8 SDK 8.0.425 into `tools/external/dotnet`, and Mono.Cecil 0.10.0-beta6 from NuGet.
+- Downloads AssetRipper 2.0.0, the .NET 8 SDK 8.0.425 and Mono.Cecil 0.10.0-beta6 into the shared tools folder `%LOCALAPPDATA%\vita-port-kit` (`VITA_PORT_KIT_HOME` moves it), reused across ports.
 - Finds [the game](#the-game).
 - With `--vita`, installs [the PS Vita SDK](#the-ps-vita-sdk) and its tools.
 - Removes the editor's license checks and starts the editor once. See [The Unity license](#the-unity-license).
@@ -54,12 +54,12 @@ Setup checks every download against a pinned hash. It runs a Unity installer onl
 | `--il2cpp` | Also install the editor's Windows IL2CPP module. An IL2CPP player also needs Visual Studio 2022 Build Tools with "Desktop development with C++". The doctor prints the command that installs them. |
 | `--vita` | Also install the PS Vita module, the PS Vita SDK, Target Manager Server and Publishing Tools. |
 | `--vita-sdk <path>` | Use your own PS Vita SDK, an archive such as `.zip` or `.7z` or a folder, instead of the download. Implies `--vita`. |
-| `--vita-sdk-dir <dir>` | Extract the archive or copy the folder here. The default for an archive is `C:\vitasdk`. Without this option, a folder is used where it is. |
+| `--vita-sdk-dir <dir>` | Extract the archive or copy the folder here. The default for an archive is `%LOCALAPPDATA%\vita-port-kit\psp2-sdk`. Without this option, a folder is used where it is. |
 | `--vita-host <address>` | Set `CROW_VITA_HOST`, the console's address, for `vita.py`. |
 | `--game <folder>` | Set `CROW_GAME` to this copy of the game. |
 | `--yes`, `-y` | Accept every offer without asking. Setup offers to set a variable for a game or SDK it found, and to run the SDK's tool installers. Without a terminal to ask in, it declines and tells you to rerun with `--yes`. |
 | `--dry-run` | Report what setup would do, and change nothing. |
-| `--keep-downloads` | Keep the installers and archives in `work/installers`. |
+| `--keep-downloads` | Keep the installers and archives in `%LOCALAPPDATA%\vita-port-kit\downloads`. |
 | `--no-unigate` | Keep the editor's license checks, for an editor with a license of its own. `build.py` takes this option too. |
 | `--skip-license-check` | Don't start the editor at the end. |
 
@@ -71,7 +71,7 @@ uv run tools/setup.py download editor il2cpp vita assetripper dotnet cecil --to 
 
 ### The game
 
-The Steam and GOG releases build the same game. They have the same assets, and their code differs only in the store it signs in to. The pipeline replaces both store libraries with stubs (`STUBBED_ON` in `pipeline.py`), so no player signs in to Steam or GOG Galaxy.
+The Steam and GOG releases build the same game. They have the same assets, and their code differs only in the store it signs in to. The pipeline replaces both store libraries with stubs (`CrowCountry.stubbed_on` in `pipeline.py`), so no player signs in to Steam or GOG Galaxy.
 
 The pipeline reads the game from `CROW_GAME` if it is set. Otherwise it looks in `C:\Program Files (x86)\Steam\steamapps\common\Crow Country`, then in `C:\GOG Games\Crow Country`. Setup also searches your other Steam libraries and the folder GOG's installer recorded. If it finds the game in one of them, it offers to set `CROW_GAME`.
 
@@ -79,7 +79,7 @@ The rules were written for version 1.0.1 of the game, built with Unity 2022.3.49
 
 ### The PS Vita SDK
 
-With `--vita`, setup looks for an SDK in `SCE_PSP2_SDK_DIR`, in `C:\vitasdk` and in the SCE folder's `PSP2 SDKs`. If it finds none, it downloads `SDK Software/PSVITA.zip` (350 MB) from archive.org's [copy of the SDK 3.570 DevNet release](https://archive.org/details/psvita-sdk-3.570-devnet-full) and extracts it, so the SDK is in `C:\vitasdk\PSVITA\sdk`. Setup then applies Sony's `psp2cgc` and `libc` patches from the same item, which bring the SDK from 3.570.011 to 3.570.071.
+With `--vita`, setup looks for an SDK in `SCE_PSP2_SDK_DIR`, in `%LOCALAPPDATA%\vita-port-kit\psp2-sdk`, in `C:\vitasdk` (read if already there, never written) and in the SCE folder's `PSP2 SDKs`. If it finds none, it downloads `SDK Software/PSVITA.zip` (350 MB) from archive.org's [copy of the SDK 3.570 DevNet release](https://archive.org/details/psvita-sdk-3.570-devnet-full) and extracts it, so the SDK is in `%LOCALAPPDATA%\vita-port-kit\psp2-sdk\sdk`. Setup then applies Sony's `psp2cgc` and `libc` patches from the same item, which bring the SDK from 3.570.011 to 3.570.071.
 
 To use your own copy, pass it with `--vita-sdk`. Setup extracts a `.zip` itself. For other archives it uses 7-Zip if it is installed, or else Windows' own `tar`, which reads `.7z` and `.rar` too. In either case it finds the SDK folder, the one with `host_tools` and `target`, and checks two things:
 
@@ -92,17 +92,17 @@ Setup sets `SCE_PSP2_SDK_DIR` and `SCE_ROOT_DIR` for your user. New shells see t
 
 ### The Unity license
 
-Every build runs the editor in batch mode, and Unity hides the PS Vita target unless the license includes console access. So setup patches the editor with [unigate](https://github.com/xob0t/unigate), which removes the license checks of 2017.x to 2018.2.x editors. Setup downloads `unigate.py` at a pinned commit into `tools/external/unigate`, checks its hash and runs it on `Unity.exe`. unigate keeps the original beside it as `Unity.exe<date>.orig.bak`.
+Every build runs the editor in batch mode, and Unity hides the PS Vita target unless the license includes console access. So setup patches the editor with [unigate](https://github.com/xob0t/unigate), which removes the license checks of 2017.x to 2018.2.x editors. Setup downloads `unigate.py` at a pinned commit into `%LOCALAPPDATA%\vita-port-kit\unigate-e16b3b08915d`, checks its hash and runs it on `Unity.exe`. unigate keeps the original beside it as `Unity.exe<date>.orig.bak`.
 
 Close Unity before you run setup. Windows can't write the `Unity.exe` of a running editor, and setup then asks you to close Unity and run it again. If you have a license of your own, pass `--no-unigate` and activate the license in the editor.
 
 To undo the patch, close Unity and run:
 
 ```powershell
-uv run tools/external/unigate/unigate.py --editor "$env:LOCALAPPDATA\Unity\Editors\2018.2.19f1\Editor" --restore
+uv run "$env:LOCALAPPDATA\vita-port-kit\unigate-e16b3b08915d\unigate.py" --editor "$env:LOCALAPPDATA\Unity\Editors\2018.2.19f1\Editor" --restore
 ```
 
-Setup then starts the editor once with an empty project in a temporary folder, which takes about a minute. It reads the editor's log, and with `--vita` it checks that the editor loaded its PS Vita module. A pass goes into `work/license-check.ok`, and setup skips the check until the editor changes. To check again, run `uv run tools/setup.py doctor --license`. Without `--target` that includes the PS Vita module, so pass `--target windows` if you didn't install it.
+Setup then starts the editor once with an empty project in a temporary folder, which takes about a minute. It reads the editor's log, and with `--vita` it checks that the editor loaded its PS Vita module. A pass goes into `%LOCALAPPDATA%\vita-port-kit\license-check.ok`, shared across ports, and setup skips the check until the editor changes. To check again, run `uv run tools/setup.py doctor --license`. Without `--target` that includes the PS Vita module, so pass `--target windows` if you didn't install it.
 
 ### Checking the setup
 
@@ -124,14 +124,14 @@ If you prefer to install things yourself, these are the steps setup takes:
 
 - Run `uv sync` in the repository.
 - Install the game. If it isn't in Steam's or GOG's default folder, set `CROW_GAME` to its folder.
-- Extract `AssetRipper_win_x64.zip` from the [AssetRipper](https://github.com/AssetRipper/AssetRipper) 2.0.0 release to `tools\external\assetripper-2.0.0`.
-- Extract [dotnet-sdk-8.0.425-win-x64.zip](https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.425/dotnet-sdk-8.0.425-win-x64.zip) to `tools\external\dotnet`. The pipeline builds USCSandbox, the shader decompiler, with it.
+- Extract `AssetRipper_win_x64.zip` from the [AssetRipper](https://github.com/AssetRipper/AssetRipper) 2.0.0 release to `%LOCALAPPDATA%\vita-port-kit\assetripper-2.0.0`.
+- Extract [dotnet-sdk-8.0.425-win-x64.zip](https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.425/dotnet-sdk-8.0.425-win-x64.zip) to `%LOCALAPPDATA%\vita-port-kit\dotnet-8.0.425`. The pipeline builds USCSandbox, the shader decompiler, with it.
 - Install Unity 2018.2.19f1 with its [installer](https://download.unity3d.com/download_unity/06990f28ba00/Windows64EditorInstaller/UnitySetup64-2018.2.19f1.exe). In a Command Prompt, run `UnitySetup64-2018.2.19f1.exe /S /D=%LOCALAPPDATA%\Unity\Editors\2018.2.19f1`.
 - For IL2CPP players, install the Windows IL2CPP module with its [installer](https://download.unity3d.com/download_unity/06990f28ba00/TargetSupportInstaller/UnitySetup-Windows-IL2CPP-Support-for-Editor-2018.2.19f1.exe) and the same `/S /D=...` arguments. Also install Visual Studio 2022 Build Tools with "Desktop development with C++".
 - For the PS Vita, install the PS Vita module, `UnitySetup-Playstation-Vita-Support-for-Editor-2018.2.19f1.exe`, the same way. Unity no longer serves it, but [archive.org has a copy](https://archive.org/details/unitypsvitasupport). Before you run it, check with PowerShell's `Get-AuthenticodeSignature` that Unity Technologies signed it.
-- For the PS Vita, install Sony's PS Vita SDK 3.570 or later, and set `SCE_PSP2_SDK_DIR` to its folder, for example `C:\vitasdk\PSVITA\sdk`. Install Target Manager Server and Publishing Tools, and set `SCE_ROOT_DIR` to their folder, for example `C:\Program Files (x86)\SCE`. Before the Publishing Tools installer, turn on .NET Framework 3.5 in "Turn Windows features on or off", or run `DISM /Online /Enable-Feature /FeatureName:NetFx3 /All` as administrator.
+- For the PS Vita, install Sony's PS Vita SDK 3.570 or later (for example into `%LOCALAPPDATA%\vita-port-kit\psp2-sdk\sdk`), and set `SCE_PSP2_SDK_DIR` to its folder if it is elsewhere. Install Target Manager Server and Publishing Tools, and set `SCE_ROOT_DIR` to their folder, for example `C:\Program Files (x86)\SCE`. Before the Publishing Tools installer, turn on .NET Framework 3.5 in "Turn Windows features on or off", or run `DISM /Online /Enable-Feature /FeatureName:NetFx3 /All` as administrator.
 
-The pipeline fetches the rest on first use. That is Mono.Cecil if setup didn't, USCSandbox at a pinned commit with the patches in `tools/downgrade/patches`, and vita-parse-core for `vita.py crashes`. It compiles its C# helpers with the .NET Framework 4 compiler that comes with Windows.
+The pipeline fetches the rest into `%LOCALAPPDATA%\vita-port-kit` on first use. That is Mono.Cecil if setup didn't, USCSandbox at a pinned commit with `vita-port-kit`'s patches, and vita-parse-core for `vita.py crashes`. It compiles its C# helpers with the .NET Framework 4 compiler that comes with Windows.
 
 ## 2. Build
 
@@ -148,7 +148,7 @@ uv run build.py --dry-run             # print the setup command and the stages, 
 1. `rip`. AssetRipper exports the game as a 2018.2 project into `work/rip-2018.2.19f1`, which all targets share. `build.py` skips this stage while the export comes from the same game files, AssetRipper and settings.
 2. `project`. It assembles the Unity project in `work/crow-2018.2.19f1-vita`, or `work/crow-2018.2.19f1` for Windows. It rewrites the game's assemblies, decompiles the shaders and applies the asset rules.
 3. `build`. The editor imports the project in batch mode and builds the player into `builds/crow-2018.2.19f1-vita`. A Windows player goes to `builds/crow-2018.2.19f1/CrowCountry.exe`, or `builds/crow-2018.2.19f1-il2cpp/CrowCountry.exe` for IL2CPP.
-4. `package`, for the PS Vita only. It makes `builds/crow-2018.2.19f1-vita.vpk` with the title ID `CROW00001`. It downloads the game's Steam store images for the LiveArea art.
+4. `package`, for the PS Vita only. It makes `builds/crow-2018.2.19f1-vita.vpk` with the title ID `CROW00001`. It downloads the game's Steam store images for the LiveArea art. The PS Vita app version (`APP_VER`, passed to the editor as `-vitaAppVersion`) comes from the latest `vMAJOR.MINOR.PATCH` git tag reachable from `HEAD` (`v1.1.2` becomes `01.12`), or `VERSION` in a release ZIP, or `01.00` without one.
 
 `build.py` holds a build lock from `tools/downgrade/lock.py` for the whole run. That is `vita-build` when the targets include the PS Vita, and `pc-build` otherwise. If another job is running the pipeline, `build.py` waits for it.
 
@@ -184,7 +184,7 @@ Other jobs on the machine share `work/`, `builds/` and `artifacts/`, so run each
 uv run tools/downgrade/lock.py run vita-build "me: what for" --wait 1800 -- uv run tools/downgrade/pipeline.py project
 ```
 
-Use `pc-build` for a Windows stage. Without a lock, `pipeline.py` stops if another run holds one, and warns otherwise. `tools/downgrade/lock.py` has the details.
+Use `pc-build` for a Windows stage. Without `lock.py run`, `pipeline.py` takes the build lock itself and stops if another job holds it. `tools/downgrade/lock.py` has the details.
 
 For quicker rounds on the PS Vita:
 
@@ -199,11 +199,11 @@ uv run tools/downgrade/vita.py --build builds/crow-2018.2.19f1-vita-scenes insta
 
 `build --scenes` builds the first scene, Logos, and the named ones into `builds/crow-2018.2.19f1-vita-scenes`. It leaves the full build alone. Use it only for tests, because the game loads scenes by name and loading a scene the build left out fails. `build --development` makes Unity's development player.
 
-[vita.md](vita.md#code-changes-without-a-full-build) has more on quick rounds. The players take `-crow-*` flags for measurements, listed in [vita.md](vita.md#probe-flags). `tools/downgrade/vitalike.py` runs the Windows IL2CPP player at about the PS Vita's CPU speed. The console tools find the console at `CROW_VITA_HOST`, or at `DRIFTER_VITA_HOST` if you set that up for The Drifter's port.
+[vita.md](vita.md#code-changes-without-a-full-build) has more on quick rounds. The players take `-crow-*` flags for measurements, listed in [vita.md](vita.md#probe-flags). `tools/downgrade/vitalike.py` runs the Windows IL2CPP player at about the PS Vita's CPU speed. The console tools find the console at `CROW_VITA_HOST`, then `VITA_HOST`, then `DRIFTER_VITA_HOST` (`[vita] host_fallbacks` in `port.toml`).
 
 ### Build switches
 
-These environment variables change what a stage writes, for experiments and measurements. The list is `BUILD_SWITCHES` in `tools/downgrade/common.py`.
+These environment variables change what a stage writes, for experiments and measurements. The list is registered via `add_switches` in `tools/downgrade/common.py` (stored in `vitakit.common.BUILD_SWITCHES`, with `CROW_GFX_JOBS` from the kit).
 
 - `pipeline.py` stops before any stage on a value a switch doesn't take.
 - Each stage logs the values in effect.
@@ -276,11 +276,11 @@ After a build, the editor also rewrites some project files it imported, such as 
 
 If `compare` reports a new difference, something new varies or one of the pipeline's fixes stopped working. These are the fixes:
 
-- `pipeline.reproducible_assembly` sets the time stamp, module ID and a GUID in the tools' assemblies, since the .NET Framework's `csc` has no `/deterministic`.
+- `vitakit.downgrade.pipeline.reproducible_assembly` sets the time stamp, module ID and a GUID in the tools' assemblies, since the .NET Framework's `csc` has no `/deterministic`.
 - `Merge.PickSeed` in `compat/Merge.cs` seeds each of the build's random picks from where its script is.
-- `asset_rules.product_guid` fixes the project's `productGUID`, and `asset_rules.name_overlay` the names of assets whose names can't be file names.
+- `vitakit.downgrade.rules.project.product_guid` fixes the project's `productGUID`, and `asset_rules.name_overlay` the names of assets whose names can't be file names.
 - `unity/MeshCombineBake.cs` zeroes `combineTime`, and `unity/DowngradeBuild.cs` fixes a prefab instance ID in `Assets/CrowMara.unity`.
-- `pipeline.reproducible_player_data` sorts the lists in `globalgamemanagers` and derives its build GUID from the content. The `[RuntimeInitializeOnLoadMethod]` methods then run in a fixed order, CrowCompat's first.
+- `vitakit.downgrade.pipeline.reproducible_player_data` sorts the lists in `globalgamemanagers` and derives its build GUID from the content. The `[RuntimeInitializeOnLoadMethod]` methods then run in a fixed order, CrowCompat's first.
 - `package` gives every file in the VPK the same date and attributes.
 
 ## 3. Install the PS Vita app
@@ -306,11 +306,11 @@ Install `builds/crow-2018.2.19f1-vita.vpk` with VitaShell on a console with HENk
 
 ### `rip`
 
-If you see "AssetRipper did not start" or "AssetRipper export produced no project", check `tools/external/assetripper-2.0.0` and `artifacts/downgrade/assetripper.log`.
+If you see "AssetRipper did not start" or "AssetRipper export produced no project", check `%LOCALAPPDATA%\vita-port-kit\assetripper-2.0.0` and `artifacts/downgrade/assetripper.log`.
 
 ### `project`
 
-- "No .NET 8 SDK" means `tools/external/dotnet` is missing. Run setup.
+- "No .NET 8 SDK" means `%LOCALAPPDATA%\vita-port-kit\dotnet-8.0.425` is missing. Run setup.
 - A rewriter failure names the assemblies that don't resolve. Its log is `artifacts/downgrade/rewrite-<version>-<platform>.log`.
 - "Expected at least ... The export changed or the rule no longer matches it" means a rule matched less than on the export it was written for. Another release of the game is the usual cause.
 
@@ -320,8 +320,8 @@ If you see "AssetRipper did not start" or "AssetRipper export produced no projec
 - A good build logs `DOWNGRADE_BUILD Succeeded errors=0`. The stage stops on any error in the build report or any failed scene step of the editor scripts, and lists them. The report's errors are also in `<player>.messages.txt` beside the player. For experiments, `CROW_ALLOW_SCENE_FAILURES=1` lets such a build through.
 - "A Unity editor has ... open" means an editor still has the project open. Close it.
 - "PS Vita build support is not installed for this editor" means the PS Vita module is missing. Run `uv run tools/setup.py --vita`.
-- If the editor stops at once, run `uv run tools/setup.py doctor --license`. A failed check leaves the editor's log in `work/license-check.log`.
-- "This folder's path is ... characters long": `build.py` stops before setup, and the doctor lists it as `Folder path`, when the repository's folder is too deep. Unity 2018.2's `UnityLinker.exe` and `il2cpp.exe` are .NET Framework programs held to Windows' 260-character path limit, whatever Windows' long-path setting. The deepest file the PS Vita build's IL2CPP writes is 114 characters below the folder (`Library/il2cpp_cache/linkresult_<hash>/Il2CppAssemblies.suprx`), so the folder can have 144 characters; for `--il2cpp`, 108. With Windows' long paths off (`LongPathsEnabled`), Python and the other tools have the same limit, and the game's deepest file in AssetRipper's export needs the folder at 70 or fewer. From a deeper folder the build died at IL2CPP with `PathTooLongException` behind an "il2cpp.exe has stopped working" dialog. Move the whole folder to a short path such as `C:\crow` and run `build.py` again there.
+- If the editor stops at once, run `uv run tools/setup.py doctor --license`. A failed check leaves the editor's log in `%LOCALAPPDATA%\vita-port-kit\license-check.log`.
+- "This folder's path is ... characters long": `build.py` stops before setup, and the doctor lists it as `Folder path`, when the repository's folder is too deep. Unity 2018.2's `UnityLinker.exe` and `il2cpp.exe` are .NET Framework programs held to Windows' 260-character path limit, whatever Windows' long-path setting. The deepest file the PS Vita build's IL2CPP writes is 114 characters below the folder (`Library/il2cpp_cache/linkresult_<hash>/Il2CppAssemblies.suprx`), so the folder can have 144 characters; for `--il2cpp`, 108. With Windows' long paths off (`LongPathsEnabled`), Python and the other tools have the same limit, and the game's deepest file in AssetRipper's export needs the folder at 70 or fewer. From a deeper folder the build died at IL2CPP with `PathTooLongException` behind an "il2cpp.exe has stopped working" dialog. Move the whole folder to a shorter path (or enable Windows long paths for the export limit) and run `build.py` again there.
 - The pipeline turns Windows' crash dialogs off for the tools it starts (`SetErrorMode`, which they inherit; `common.no_crash_dialogs`), so a tool that crashes exits rather than waiting behind "has stopped working". Its error is in its log: IL2CPP's and UnityLinker's are in the editor's log, `artifacts/downgrade/build-<version>-<platform>.log`.
 - If IL2CPP or the PS Vita build steps fail, run `uv run tools/setup.py doctor --target vita`. If you started `pipeline.py` from a shell opened before setup, use a new shell.
 
