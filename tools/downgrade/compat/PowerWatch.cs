@@ -32,15 +32,16 @@ namespace CrowCompat
 
         static bool started, quiet;
         static volatile bool paused, unfocused;
-        static long holdUntil;  // DateTime.UtcNow ticks; Interlocked
-        static long settleTicks = TimeSpan.FromSeconds(DefaultSettle).Ticks;
+        static readonly object holdGate = new object();
+        static long holdUntil;  // DateTime.UtcNow ticks; holdGate
+        static long settleTicks = TimeSpan.FromSeconds(DefaultSettle).Ticks;  // holdGate (written once, at Install)
         DateTime lastFrame;
         float lastRealtime;
 
         // The hold after a resume, in seconds.
         internal static double Settle
         {
-            get { return TimeSpan.FromTicks(Interlocked.Read(ref settleTicks)).TotalSeconds; }
+            get { lock (holdGate) return TimeSpan.FromTicks(settleTicks).TotalSeconds; }
         }
 
         // True while the app is paused or unfocused, or within Settle seconds of coming back. A deadline more than
@@ -51,32 +52,26 @@ namespace CrowCompat
             get
             {
                 if (paused || unfocused) return true;
-                long until = Interlocked.Read(ref holdUntil), now = DateTime.UtcNow.Ticks, settle = Interlocked.Read(ref settleTicks);
-                if (until - now > settle)
+                lock (holdGate)
                 {
-                    Interlocked.CompareExchange(ref holdUntil, now + settle, until);
-                    return true;
+                    long now = DateTime.UtcNow.Ticks;
+                    if (holdUntil - now > settleTicks)
+                    {
+                        holdUntil = now + settleTicks;
+                        return true;
+                    }
+                    return now < holdUntil;
                 }
-                return now < until;
             }
         }
 
-        // Starts (or restarts) the Settle seconds after a resume: the deadline becomes now + Settle unless it is already
-        // later and no more than Settle ahead. A deadline more than Settle ahead was left by a clock that stepped back,
-        // and is replaced too, so a Hold clamp that stalled before its CAS can't then cut this resume's hold short (its
-        // CAS fails). The deadline is read before the clock: one another watcher set meanwhile is never more than
-        // Settle ahead of a later reading, so a watcher that stalls in between can't shorten it (its CAS fails, and it
-        // reads both again).
+        // Starts (or restarts) the Settle seconds after a resume, from now. Hold and Resumed read the clock and the
+        // deadline and write it as one step under holdGate (they run a few times a second at most), so no two of them
+        // interleave: a later call always reads a later clock, unless the clock stepped back, and then Settle from now
+        // is the hold wanted.
         internal static void Resumed()
         {
-            long settle = Interlocked.Read(ref settleTicks);
-            while (true)
-            {
-                long until = Interlocked.Read(ref holdUntil);
-                long now = DateTime.UtcNow.Ticks, wanted = now + settle;
-                if (until >= wanted && until - now <= settle) return;
-                if (Interlocked.CompareExchange(ref holdUntil, wanted, until) == until) return;
-            }
+            lock (holdGate) holdUntil = DateTime.UtcNow.Ticks + settleTicks;
         }
 
         // The time of day, for the lines (the wall clock is what jumps over a sleep).
@@ -101,7 +96,7 @@ namespace CrowCompat
                 Debug.Log("CROW_POWER -crow-clock-settle takes seconds, 0 to " + MaxSettle + "; " + DefaultSettle + " kept");
                 settle = (float)DefaultSettle;
             }
-            Interlocked.Exchange(ref settleTicks, TimeSpan.FromSeconds(settle).Ticks);
+            lock (holdGate) settleTicks = TimeSpan.FromSeconds(settle).Ticks;
             quiet = CrowFlags.Value(args, "-crow-power-log") == "off";
             var host = new GameObject("CrowPowerWatch");
             host.hideFlags = HideFlags.HideAndDontSave;
