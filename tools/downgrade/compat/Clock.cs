@@ -172,7 +172,9 @@ namespace CrowCompat
                 last = now;
                 try
                 {
-                    if (gap >= KeeperGap)
+                    // A wait that ended a second or more early by the wall clock counts too: the clock stepped back,
+                    // which can hide a suspend in the same wait (a false hold at worst).
+                    if (gap >= KeeperGap || gap <= -KeeperGap)
                     {
                         sitOut = SettleWaits();
                         PowerWatch.Resumed();
