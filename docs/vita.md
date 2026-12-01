@@ -122,16 +122,18 @@ The guard can only see a wake after it happens:
 
 - The keeper makes no plugin call while the app is paused or unfocused, or within `-crow-clock-settle <s>` (default 5) of a resume, a refocus or a jump of the wall clock.
 - Three watchers look for the jump. The CrowPower thread counts a 1 s sleep that took 4 s more. The main thread counts a frame that took 4 s more by the wall clock than by `realtimeSinceStartup`. The keeper counts its own 2 s wait when it ends 1 s or more late.
-- The keeper stamps each check when its wait ends, before the hold test and the gate. Just before each clock set it checks that the stamp is under a second old. If it isn't, it skips the set, logs `CLOCK check cut by a suspend` and holds.
+- The keeper stamps each check when its wait ends, before the hold test and the gate. Just before each clock set it checks again that no hold has begun and that the stamp is under a second old. If the stamp is older, it skips the set, logs `CLOCK check cut by a suspend` and holds.
+- A clock the system refused, or that read back wrong, in a check that a suspend or a resume cut into stays kept, and the keeper tries it again after the hold.
 - A suspend between that last test and the system call itself can't be ruled out from C#. The native plugin is unchanged.
-- If the wall clock steps back, for example at a time sync once Wi-Fi is back, a hold whose end is more than the settle time ahead starts again from that moment. A step back neither ends it early nor stretches it.
+- A new wake signal only moves the hold's end later, never earlier. If the wall clock steps back, for example at a time sync once Wi-Fi is back, a hold whose end is more than the settle time ahead starts again from that moment.
 - A check that throws is skipped and logged as `CLOCK check failed`, again only when the exception type changes, and the keeper goes on. Before this, an exception ended the keeper thread.
+- Not covered: the clock sets at startup and from `-crow-cycle`'s `gpu=`, `cpumhz=` and `xbarmhz=` run on the main thread and don't wait for a hold. `-crow-cycle` is a measurement flag. The watchers also rely on the wall clock jumping over a sleep, as it did on the console in MRB, so a suspend shorter than a second can go unseen until Unity's focus event.
 
 The log shows how far a resume got:
 
 - `CROW_POWER pause on|off` and `focus on|off`, with the time of day.
 - `CROW_POWER thread back after <s> s` and `main thread back after <s> s`. A long loading frame can also give the main thread's line. That line gives `realtimeSinceStartup`'s step too, and only a wall-clock jump past it starts a hold.
-- The keeper's `CLOCK keeper back after <s> s`, `held`, and `hold over` with the clocks it found, then `reset` if it sets them.
+- The keeper's `CLOCK keeper back after <s> s` and `held`, then `reset` if its first check after the hold sets a clock, and `hold over` with the clocks after that check.
 
 `-crow-power-log off` silences the CROW_POWER lines, and the hold stays.
 

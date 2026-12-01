@@ -30,10 +30,10 @@ using UnityEngine;
 // wake was the likely cause of a hang of the whole console. Its own wake test is tighter than PowerWatch's: a 2 s
 // wait more than KeeperGap (1 s) late counts. A suspend can also freeze the keeper part way through a check (in MRB
 // it set the clocks 10 ms before Unity's focus event), so each check is stamped when its wait ends, before the hold
-// test and the gate, and each set first checks that the stamp is under a second old (Stale). A suspend between that
+// test and the gate, and each set first checks that no hold began and the stamp is under a second old (Blocked). A suspend between that
 // test and the system call itself can't be ruled out from here. A check that throws is skipped and logged (again
 // only when the exception type changes), and the keeper goes on.
-// Lines: "keeper back after <s> s", "held" once per hold, "hold over" with the clocks it found, "check cut by a
+// Lines: "keeper back after <s> s", "held" once per hold, "hold over" with the clocks after its check, "check cut by a
 // suspend", "check failed", and "reset" when it sets them.
 // Part of CrowCompat; see Compat2018.cs.
 namespace CrowCompat
@@ -124,19 +124,25 @@ namespace CrowCompat
             return started != 0 && DateTime.UtcNow.Ticks - started > TimeSpan.FromSeconds(KeeperGap).Ticks;
         }
 
+        // On the keeper's thread, just before a set: the check is stale, or a hold began since it started (Unity's
+        // focus event, or a watcher, while the keeper waited for the gate or read a clock).
+        static bool Blocked()
+        {
+            return Thread.CurrentThread == keeper && (Stale() || PowerWatch.Hold);
+        }
+
         static void Keep()
         {
-            DateTime last = DateTime.UtcNow;
             bool held = false;
             string failing = null;  // the exception type of the checks failing in a row, null while they work
             while (true)
             {
+                DateTime last = DateTime.UtcNow;  // the wait alone is measured, not the pass before it
                 Thread.Sleep(2000);
                 // Stamped before anything that can block (the hold test, the gate), so a suspend in any of it is seen.
                 DateTime now = DateTime.UtcNow;
                 Interlocked.Exchange(ref checkStarted, now.Ticks);
                 double gap = (now - last).TotalSeconds - 2.0;
-                last = now;
                 try
                 {
                     if (gap >= KeeperGap)
@@ -153,13 +159,20 @@ namespace CrowCompat
                         held = true;
                         continue;
                     }
+                    bool firstAfterHold = held;
                     lock (gate)
                     {
-                        if (held) Debug.Log("CLOCK hold over at " + PowerWatch.Now() + ": " + (Describe() ?? "?") + " MHz (arm/gpu/bus/xbar), checking");
-                        held = false;
-                        if (keepArm && !Stale()) keepArm = Apply(null);
+                        // A clock the system refused, or that read back wrong, while a suspend or resume cut in stays kept.
+                        bool wasArm = keepArm, wasGpu = keepFixed[Gpu], wasXbar = keepFixed[Xbar];
+                        if (keepArm && !Blocked()) keepArm = Apply(null);
                         for (int which = Gpu; which <= Xbar; which++)
-                            if (keepFixed[which] && !Stale()) keepFixed[which] = ApplyFixed(which, null);
+                            if (keepFixed[which] && !Blocked()) keepFixed[which] = ApplyFixed(which, null);
+                        if (Blocked())
+                        {
+                            keepArm = wasArm;
+                            keepFixed[Gpu] = wasGpu;
+                            keepFixed[Xbar] = wasXbar;
+                        }
                     }
                     if (Stale())
                     {
@@ -167,6 +180,13 @@ namespace CrowCompat
                         Debug.Log("CLOCK check cut by a suspend at " + PowerWatch.Now() + ": no clock set for " +
                                   PowerWatch.Settle.ToString("F0", CultureInfo.InvariantCulture) + " s");
                         held = true;
+                    }
+                    else if (PowerWatch.Hold) held = true;  // a resume during the check: "hold over" again after it
+                    else
+                    {
+                        held = false;
+                        // After the sets, so its clock reads and a slow log write delay no set.
+                        if (firstAfterHold) Debug.Log("CLOCK hold over at " + PowerWatch.Now() + ": checked, clocks now " + (Describe() ?? "?") + " MHz (arm/gpu/bus/xbar)");
                     }
                     failing = null;
                 }
@@ -212,7 +232,7 @@ namespace CrowCompat
                     if (why != null) Debug.Log("CLOCK " + why + ": " + Names[which] + " " + before + " MHz, target " + goal);
                     return true;
                 }
-                if (Stale()) return true;  // suspended since the check began: no set now (Keep holds)
+                if (Blocked()) return true;  // suspended or resumed since the check began: no set now (Keep holds)
                 int result = SetFixed(which, goal);
                 int after = GetFixed(which);
                 Debug.Log("CLOCK " + (why ?? "reset") + ": " + Names[which] + " " + before + " -> " + after + " MHz (target " + goal
@@ -313,7 +333,7 @@ namespace CrowCompat
                     if (why != null) Debug.Log("CLOCK " + why + ": ARM " + before + " MHz, target " + target);
                     return true;
                 }
-                if (Stale()) return true;  // suspended since the check began: no set now (Keep holds)
+                if (Blocked()) return true;  // suspended or resumed since the check began: no set now (Keep holds)
                 int result = CrowClockSetArm(target);
                 int after = CrowClockGetArm();
                 Debug.Log("CLOCK " + (why ?? "reset") + ": ARM " + before + " -> " + after + " MHz (target " + target

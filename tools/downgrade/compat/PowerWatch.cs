@@ -28,6 +28,7 @@ namespace CrowCompat
         // A jump of the wall clock this much past the thread's or frame's own wait counts as a suspend.
         internal const double GapSeconds = 4.0;
         const double DefaultSettle = 5.0;
+        const float MaxSettle = 3600f;
 
         static bool started, quiet;
         static volatile bool paused, unfocused;
@@ -60,10 +61,18 @@ namespace CrowCompat
             }
         }
 
-        // Starts (or restarts) the Settle seconds after a resume.
+        // Starts (or restarts) the Settle seconds after a resume. It only moves the deadline later, so a watcher that
+        // read the clock before another can't shorten the hold; a deadline more than Settle ahead (the clock stepped
+        // back) is replaced.
         internal static void Resumed()
         {
-            Interlocked.Exchange(ref holdUntil, DateTime.UtcNow.Ticks + Interlocked.Read(ref settleTicks));
+            long settle = Interlocked.Read(ref settleTicks);
+            while (true)
+            {
+                long now = DateTime.UtcNow.Ticks, until = Interlocked.Read(ref holdUntil), wanted = now + settle;
+                if (until >= wanted && until - now <= settle) return;
+                if (Interlocked.CompareExchange(ref holdUntil, wanted, until) == until) return;
+            }
         }
 
         // The time of day, for the lines (the wall clock is what jumps over a sleep).
@@ -83,9 +92,9 @@ namespace CrowCompat
             started = true;
             string[] args = ProbeFiles.Args;
             float settle = CrowFlags.Number(args, "-crow-clock-settle", (float)DefaultSettle);
-            if (settle < 0f || float.IsNaN(settle) || float.IsInfinity(settle))
+            if (!(settle >= 0f && settle <= MaxSettle))  // NaN fails both
             {
-                Debug.Log("CROW_POWER -crow-clock-settle takes seconds, 0 or more; " + DefaultSettle + " kept");
+                Debug.Log("CROW_POWER -crow-clock-settle takes seconds, 0 to " + MaxSettle + "; " + DefaultSettle + " kept");
                 settle = (float)DefaultSettle;
             }
             Interlocked.Exchange(ref settleTicks, TimeSpan.FromSeconds(settle).Ticks);
@@ -141,15 +150,15 @@ namespace CrowCompat
 
         void OnApplicationPause(bool pause)
         {
+            if (!pause) Resumed();  // before the flag clears, so Hold never reads false in between
             paused = pause;
-            if (!pause) Resumed();
             Line("CROW_POWER pause " + (pause ? "on" : "off") + " at " + Now() + " (t=" + Time.realtimeSinceStartup.ToString("F1", CultureInfo.InvariantCulture) + ")");
         }
 
         void OnApplicationFocus(bool focus)
         {
+            if (focus) Resumed();  // before the flag clears, so Hold never reads false in between
             unfocused = !focus;
-            if (focus) Resumed();
             Line("CROW_POWER focus " + (focus ? "on" : "off") + " at " + Now() + " (t=" + Time.realtimeSinceStartup.ToString("F1", CultureInfo.InvariantCulture) + ")");
         }
     }
