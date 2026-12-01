@@ -178,7 +178,7 @@ def flags_for(mode, args, run):
 
 
 def vita_runs(args):
-    import vita
+    from vitakit.downgrade import vita
 
     tag_dir = OUT / args.tag
     tag_dir.mkdir(parents=True, exist_ok=True)
@@ -270,7 +270,7 @@ def pc_player(build: Path):
     """A copy of the Windows build (hard links, so it costs nothing) whose CrowCompat.dll is the one
     compiled from today's sources (Mono builds), so the benchmark runs without a new build. Steam's
     steam_api library and steam_appid.txt are left out (the build's Steam wrappers are stubs anyway)."""
-    import run_player
+    from vitakit.downgrade import run_player
 
     exe = run_player.player_copy(build, PC_COPY)  # made again every time: its CrowCompat.dll changes
     managed = PC_COPY / 'CrowCountry_Data' / 'Managed' / 'CrowCompat.dll'
@@ -282,8 +282,10 @@ def pc_player(build: Path):
 
         compat = WORK / 'fightbench' / 'compat' / 'CrowCompat.dll'
         compat.parent.mkdir(parents=True, exist_ok=True)
+        crow = pipeline.PIPELINE
+        sources = [pipeline.source(name) for name in crow.compat_parts]
         with contextlib.redirect_stdout(io.StringIO()):  # csc's command line
-            pipeline.engine_library(TARGET, compat, pipeline.COMPAT_SOURCES, pipeline.COMPAT_MODULES)
+            crow.engine_library(TARGET, compat, sources, crow.compat_modules, crow.compat_defines)
         managed.unlink()
         shutil.copy2(compat, managed)
         print(f'player copy {PC_COPY} with {compat}')
@@ -293,7 +295,7 @@ def pc_player(build: Path):
 
 
 def pc_runs(args):
-    import run_player
+    from vitakit.downgrade import run_player
 
     tag_dir = OUT / args.tag
     tag_dir.mkdir(parents=True, exist_ok=True)
@@ -380,7 +382,7 @@ def main():
 
     if args.target == 'vita':
         args.build = args.build or VITA_BUILD
-        import lock
+        from vitakit.downgrade import lock
 
         # Any run this process is in, or CROW_HOLDER naming the holder (lock.ours).
         if not lock.ours('vita-device'):

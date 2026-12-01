@@ -21,9 +21,9 @@ import sys
 import time
 from pathlib import Path
 
-import run_player
 from common import ROOT, TARGET, WORK, build_folder, number, project_folder, split_at_dashes
 from playerlog import heartbeats
+from vitakit.downgrade import run_player
 
 OUT = ROOT / 'artifacts' / 'sweep'
 COPY = WORK / 'sweep' / 'player'

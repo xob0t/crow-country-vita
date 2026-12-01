@@ -32,7 +32,14 @@ from pathlib import Path
 
 from common import ROOT, WORK, build_folder, split_at_dashes
 from playerlog import heartbeats
-from winapi import CREATE_SUSPENDED, HIGH_PRIORITY_CLASS, PROCESS_ALL_ACCESS, check, kernel32, kill_on_close_job
+from vitakit.downgrade.winapi import (
+    CREATE_SUSPENDED,
+    HIGH_PRIORITY_CLASS,
+    PROCESS_ALL_ACCESS,
+    check,
+    kernel32,
+    kill_on_close_job,
+)
 
 BUILD = build_folder('windows', 'il2cpp')
 COPY = WORK / 'vitalike' / 'player'
@@ -203,7 +210,7 @@ def slow_down(pid, cap, period_ms=DEFAULT_PERIOD_MS, cores=DEFAULT_CORES, guard=
 
 
 def launch(args, flags):
-    import run_player
+    from vitakit.downgrade import run_player
 
     exe = run_player.player_copy(
         args.build.resolve(), COPY, link=False, sources=['GameAssembly.dll', 'CrowCountry_Data/globalgamemanagers']
