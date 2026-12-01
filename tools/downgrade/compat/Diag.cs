@@ -75,6 +75,7 @@ namespace CrowCompat
             Guard("Memory", Memory.Install);
             Guard("Audio", Audio.InstallDefaults);  // before Loading's title prefetch, whose loading thread it moves
             Guard("Loading", Loading.Install);
+            Guard("PowerWatch", PowerWatch.Install);  // sleep and resume: the clock keeper's hold (PowerWatch.cs), before Clock
             Guard("Clock", Clock.Install);
             Guard("Alloc", Alloc.Install);
             Guard("IdleAudio", IdleAudio.Install);
