@@ -40,16 +40,15 @@ using UnityEngine;
 // A thread that sets none reads DefaultThreadCurrentCulture at every use (Thread.CurrentCulture
 // keeps nothing until it is set), so threads started before (the log's writer, audio, the title's
 // prefetch) follow it too.
+// The culture's part (-crow-culture, Culture) is the kit's compat/Settings.cs.
 // Part of CrowCompat; see Compat2018.cs.
 namespace CrowCompat
 {
-    public static class Settings
+    public static partial class Settings
     {
         static int? consoleMode;
         static bool? switchAnimation;
         static bool consoleModeSet;
-
-        static bool Vita { get { return Application.platform == RuntimePlatform.PSP2; } }
 
         // Control Mode Console's value: 0 leaves the game's (desktop) behaviour.
         public static int ConsoleControlMode()
@@ -81,31 +80,6 @@ namespace CrowCompat
                 if (switchAnimation.Value) Debug.Log("CROW_SETTINGS platform animations as on the Switch");
             }
             return switchAnimation.Value ? onNS : onWin;
-        }
-
-        // -crow-culture, from ProbeFiles.Install: the line to log (null on desktop players left at the system's). Never throws:
-        // a name the runtime doesn't know (CultureNotFoundException) leaves the system's, with a "failed" line.
-        internal static string Culture()
-        {
-            string value = "?", system = "?";
-            try
-            {
-                system = CultureInfo.CurrentCulture.Name;
-                if (system.Length == 0) system = "invariant";
-                string given = CrowFlags.Value(ProbeFiles.Args, "-crow-culture");
-                value = given ?? (Vita ? "invariant" : "system");
-                if (value == "system") return given != null || Vita ? "CROW_SETTINGS culture system (" + system + "; 1.5 is " + 1.5f + ")" : null;
-                CultureInfo culture = value == "invariant" ? CultureInfo.InvariantCulture : CultureInfo.GetCultureInfo(value);
-                CultureInfo.DefaultThreadCurrentCulture = culture;
-                CultureInfo.DefaultThreadCurrentUICulture = culture;
-                Thread.CurrentThread.CurrentCulture = culture;
-                Thread.CurrentThread.CurrentUICulture = culture;
-                return "CROW_SETTINGS culture " + value + " (the system's: " + system + "; 1.5 is " + 1.5f + ")";
-            }
-            catch (Exception e)  // nothing was set: GetCultureInfo throws before the setters
-            {
-                return "CROW_SETTINGS culture " + value + " failed (" + e.GetType().Name + ": " + e.Message.Replace("\r", "").Replace('\n', ' ') + "), the system's (" + system + ") kept";
-            }
         }
     }
 }
