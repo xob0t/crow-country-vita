@@ -34,6 +34,7 @@ partial class DowngradeAssemblies
         passes.Add(new Pass("patches", Scope.Game, PatchPlatformAnimation));
         passes.Add(new Pass("patches", Scope.Game, PatchMaraLoader));
         passes.Add(new Pass("patches", Scope.Game, PatchLoadSceneAction));
+        passes.Add(new Pass("trophies", Scope.Game, RouteAchievements));
         passes.Add(new Pass("patches", Scope.All, CacheTypeOf));
         // ScriptCost.cs
         passes.Add(new Pass("scriptcost", Scope.All, PatchFsmExecutionStack));

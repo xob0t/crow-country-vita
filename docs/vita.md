@@ -370,6 +370,7 @@ Two more keys: `rzone=off|on` switches the scenes' AudioReverbZones, and `lowpas
 | `-crow-xbar-mhz <n>` | The GPU crossbar clock to keep, 111 or 166. Default 0, which leaves it as it is. Key `xbarmhz=`. |
 | `-crow-clock-settle <s>` | How long the clock keeper waits after a wake before it sets the clocks again. Default 5. See [Sleep and resume](#sleep-and-resume). |
 | `-crow-power-log off` | No CROW_POWER lines. The keeper's hold after a wake stays. |
+| `-crow-trophies on\|off` | Enable or disable PS Vita trophy initialization and unlocks. Default on on the PS Vita. See [trophies.md](trophies.md). |
 | `-crow-gfx-workers <priority>:<cpus>\|game` | Set Unity's two job workers to that priority and those CPUs once they first run. The priority is decimal, 64 the highest, and the CPUs are digits. Default 64:1, the render thread's priority and CPU. With graphics jobs the workers record the camera's draws. Key `workers=`. |
 | `-crow-loader-cpus <cpus>` | The CPUs of Unity's loading thread. Default 1, away from FMOD's CPU 2. `-` leaves it. |
 | `-crow-load-priority <p>` | The background loading priority for the player's scene: High, Normal, BelowNormal or Low. Default Normal when the loading thread has moved, else High. |

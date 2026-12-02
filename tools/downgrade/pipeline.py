@@ -131,6 +131,7 @@ class CrowCountry(Pipeline):
         'compat/MapPan.cs',
         'kit:compat/PowerWatch.cs',
         'kit:compat/Clock.cs',
+        'kit:compat/Trophies.cs',
         'compat/Audio.cs',
         'compat/AudioCensus.cs',
         'compat/Threads.cs',
