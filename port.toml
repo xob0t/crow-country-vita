@@ -53,15 +53,19 @@ extra_python_modules = { av = "PyAV" }
 "cc90ced94d880c2d3b2e4defa8e150c726cd4f65d02e541f23c48c864d756997" = "Steam build 18838972"
 "c2583cb7a896399a022af5928156f6dd5dd23d1be6007b04f8be7beb6283ff3f" = "GOG build 58711154377035024"
 
+[livearea]
+module = "livearea"  # tools/downgrade/livearea.py: these crops, with a better palette
+
 [livearea.sources]
 "capsule.jpg" = ["capsule_616x353.jpg", "7aa5b45abc4dda4565ef05a0095aa935fa14136bf5c732b9b07e3a18b89fd315"]
 "library.jpg" = ["library_600x900_2x.jpg", "ac3b255c0470fb08b1191f7e8da06534a24f20a9d91778387a23ccb7c6165d6c"]
 "hero.jpg" = ["library_hero.jpg", "9669615f6cc728bf238b7a6b3257918a3a09b5b957306e2c402025ee2d2e1877"]
+"logo.png" = ["logo_2x.png", "5597320cddae1f570a0cc58f1d451c432c9f4b9bc85a3342594a5445573a3b4f"]
 
 [livearea.images]
-"icon0.png" = { source = "library.jpg", crop = [225, 360, 385, 520] }
+"icon0.png" = { source = "library.jpg", crop = [245, 377, 355, 487] }
 "bg0.png" = { source = "hero.jpg" }
-"gate.png" = { source = "capsule.jpg" }
+"gate.png" = { source = "logo.png", logo = 0.92 }
 "pic0.png" = { source = "capsule.jpg" }
 
 [trophies]
