@@ -21,6 +21,7 @@ game_assembly = "Recovered.CrowCountry"
 content_id = "IV0000-CROW00001_00-CROWCOUNTRYVITA0"
 short_title = "Crow Country"
 texture_resize = "importer"
+missing_scripts = "empty"
 build_lock = true
 remove_stale = true
 incomplete_marker = true
