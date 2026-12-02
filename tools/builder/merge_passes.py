@@ -12,13 +12,14 @@ import math
 import os
 from pathlib import Path
 
-import mcs_bake as mcs
 import merge_analysis as ma
 import numpy as np
 import scene_passes as sp
 from common import log
 
-from vitakit.builder import textures, unityyaml
+from vitakit.builder import mesh_ops as mo
+from vitakit.builder import scene_edit as se
+from vitakit.builder import unityyaml
 
 # --------------------------------------------------------------------------- Constants
 
@@ -130,6 +131,10 @@ SCRIPT_SWITCHES = {
 }
 
 
+def _compat_ref(g: se.SceneGraph, class_name: str) -> dict:
+    return g.script_ref(class_name, 'CrowCompat', 'CrowCompat.dll')
+
+
 def _env(name: str, fallback: str) -> str:
     v = os.environ.get(name, '')
     return v or fallback
@@ -139,13 +144,13 @@ def _fmt_float_r(v: float) -> str:
     return f'{float(v):.9g}'
 
 
-def _draw_key(g: sp.SceneGraph, anchor_tr: int, mr_doc) -> str:
-    go_id = ma.as_int(mr_doc.fields['m_GameObject']['fileID'])
+def _draw_key(g: se.SceneGraph, anchor_tr: int, mr_doc) -> str:
+    go_id = se.as_int(mr_doc.fields['m_GameObject']['fileID'])
     f = mr_doc.fields
     return (
-        f'{anchor_tr}|{g.layer_of(go_id)}|{ma.as_int(f.get("m_CastShadows", 1))}|'
-        f'{ma.as_bool(f.get("m_ReceiveShadows"), True)}|'
-        f'{ma.as_int(f.get("m_LightProbeUsage", 1))}|{ma.as_int(f.get("m_ReflectionProbeUsage", 1))}'
+        f'{anchor_tr}|{g.layer_of(go_id)}|{se.as_int(f.get("m_CastShadows", 1))}|'
+        f'{se.as_bool(f.get("m_ReceiveShadows"), True)}|'
+        f'{se.as_int(f.get("m_LightProbeUsage", 1))}|{se.as_int(f.get("m_ReflectionProbeUsage", 1))}'
     )
 
 
@@ -169,7 +174,7 @@ def _estimate_group(slots) -> int:
 
 
 def _build_group(
-    g: sp.SceneGraph,
+    g: se.SceneGraph,
     slots: list[dict],
     attr_cache: dict,
     wcache: dict,
@@ -181,7 +186,7 @@ def _build_group(
     first = slots[0]
     anchor_tr = first['anchor']
     to_anchor = np.linalg.inv(g.world_matrix(anchor_tr, wcache)) if anchor_tr else np.eye(4, dtype=np.float64)
-    ch_str = sp.mesh_channels_str(first['rel'])
+    ch_str = mo.mesh_channels_str(first['rel'])
 
     # Chunk slots so each mesh stays <= MAX_VERTICES (65,000)
     chunks: list[list[dict]] = []
@@ -192,7 +197,7 @@ def _build_group(
         mkey = s['mkey']
         attrs = attr_cache.get(mkey)
         if attrs is None:
-            attrs = sp.mesh_extract_attrs(rel)
+            attrs = mo.mesh_extract_attrs(rel)
             attr_cache[mkey] = attrs
         src = attrs[6][s['sub']]
         n_uniq = len(np.unique(src)) if len(src) else 0
@@ -209,13 +214,13 @@ def _build_group(
 
     created_gos = []
     vert_total = byte_total = 0
-    first_mat_name = mat_name_cache.get(sp.mesh_key(first['mat_ref']), 'Material')
+    first_mat_name = mat_name_cache.get(mo.mesh_key(first['mat_ref']), 'Material')
 
     for chunk in chunks:
         slot_args = [(s['tr'], s['rel'], s['mkey'], s['sub'], s['mat_ref']) for s in chunk]
-        uniq_mats = len({sp.mesh_key(s['mat_ref']) for s in chunk})
+        uniq_mats = len({mo.mesh_key(s['mat_ref']) for s in chunk})
         mesh_name = f'CrowMerged {first_mat_name}' + (f' +{uniq_mats - 1}' if uniq_mats > 1 else '')
-        rel_mesh, mat_order, v_out, b_out = mcs.combine_slot_meshes(
+        rel_mesh, mat_order, v_out, b_out = mo.combine_slot_meshes(
             mesh_name,
             slot_args,
             to_anchor,
@@ -228,12 +233,10 @@ def _build_group(
         if rel_mesh is None:
             continue
         mesh_fid = g.sc.add_synthetic(43, rel_mesh)
-        first_go_id = ma.as_int(first['mr'].fields['m_GameObject']['fileID'])
+        first_go_id = se.as_int(first['mr'].fields['m_GameObject']['fileID'])
         go_doc, _tr_doc = g.add_game_object('CrowMerged', parent_tr=anchor_tr, layer=g.layer_of(first_go_id))
-        g.add_component(go_doc.file_id, 33, 'MeshFilter', mcs.make_mesh_filter_fields(mesh_fid))
-        g.add_component(
-            go_doc.file_id, 23, 'MeshRenderer', mcs.make_mesh_renderer_fields(first['mr'].fields, mat_order)
-        )
+        g.add_component(go_doc.file_id, 33, 'MeshFilter', se.make_mesh_filter_fields(mesh_fid))
+        g.add_component(go_doc.file_id, 23, 'MeshRenderer', se.make_mesh_renderer_fields(first['mr'].fields, mat_order))
         seen_mr = set()
         parts_list = []
         poses_list = []
@@ -245,7 +248,7 @@ def _build_group(
             parts_list.append({'fileID': str(mrid)})
             if record_poses:
                 rel_mat = to_anchor @ g.world_matrix(s['tr'], wcache)
-                poses_list.append(sp.matrix_to_yaml(rel_mat))
+                poses_list.append(se.matrix_to_yaml(rel_mat))
         g.add_monobehaviour(
             go_doc.file_id,
             merged_script,
@@ -258,23 +261,23 @@ def _build_group(
     return created_gos, vert_total, byte_total
 
 
-def _drop_meshes(g: sp.SceneGraph, merged_mr_ids: set[int], mesh_cache: dict) -> tuple[int, int]:
+def _drop_meshes(g: se.SceneGraph, merged_mr_ids: set[int], mesh_cache: dict) -> tuple[int, int]:
     """Offline equivalent of Merge.DropMeshes."""
     users: dict = {}
     kept: set = set()
     for d in g.sc.docs:
         if d.class_id == 33:
-            mkey = sp.mesh_key(d.fields.get('m_Mesh'))
+            mkey = mo.mesh_key(d.fields.get('m_Mesh'))
             if mkey is None:
                 continue
-            go_id = ma.as_int(d.fields['m_GameObject']['fileID'])
+            go_id = se.as_int(d.fields['m_GameObject']['fileID'])
             mr = g.component(go_id, 23)
             if mr is None or mr.file_id not in merged_mr_ids:
                 kept.add(mkey)
             else:
                 users.setdefault(mkey, []).append(d)
         elif d.class_id in {64, 199}:  # MeshCollider
-            mkey = sp.mesh_key(d.fields.get('m_Mesh'))
+            mkey = mo.mesh_key(d.fields.get('m_Mesh'))
             if mkey is not None:
                 kept.add(mkey)
     dropped = drop_bytes = 0
@@ -293,7 +296,7 @@ def _drop_meshes(g: sp.SceneGraph, merged_mr_ids: set[int], mesh_cache: dict) ->
 # --------------------------------------------------------------------------- Enemy Strip, Flatten, Debris
 
 
-def _idle_component(g: sp.SceneGraph, doc) -> bool:
+def _idle_component(g: se.SceneGraph, doc) -> bool:
     if doc.class_id != 114:
         return False
     name = g.script_name(doc)
@@ -309,7 +312,7 @@ def _idle_component(g: sp.SceneGraph, doc) -> bool:
         'RandomFlip',
         'RandomRotationState',
     ):
-        return not ma.as_bool(doc.fields.get('onAwake'), True) and not ma.as_bool(doc.fields.get('onEnable'), True)
+        return not se.as_bool(doc.fields.get('onAwake'), True) and not se.as_bool(doc.fields.get('onEnable'), True)
     return False
 
 
@@ -318,7 +321,7 @@ def _reasons(analysis: ma.Analysis, tr_id: int) -> list[str]:
     return w.split('+') if w else []
 
 
-def _strip_enemies(g: sp.SceneGraph, analysis: ma.Analysis, created_gos: list[int]) -> int:
+def _strip_enemies(g: se.SceneGraph, analysis: ma.Analysis, created_gos: list[int]) -> int:
     """Offline equivalent of Merge.Strip(scene, analysis, created)."""
     stripped = 0
     for go_id in created_gos:
@@ -337,11 +340,11 @@ def _strip_enemies(g: sp.SceneGraph, analysis: ma.Analysis, created_gos: list[in
             continue
         left = []
         for pref in rec.fields.get('parts') or []:
-            mr_id = ma.local_fid(pref)
+            mr_id = se.local_fid(pref)
             mr = g.by_id.get(mr_id)
             if mr is None:
                 continue
-            pgo = ma.as_int(mr.fields['m_GameObject']['fileID'])
+            pgo = se.as_int(mr.fields['m_GameObject']['fileID'])
             ptr = g.tr_of_go.get(pgo, 0)
             if not ptr or pgo not in g.by_id:
                 continue
@@ -356,7 +359,7 @@ def _strip_enemies(g: sp.SceneGraph, analysis: ma.Analysis, created_gos: list[in
     return stripped
 
 
-def _strip_blocker(g: sp.SceneGraph, go_id: int, tr_id: int, analysis: ma.Analysis) -> str | None:
+def _strip_blocker(g: se.SceneGraph, go_id: int, tr_id: int, analysis: ma.Analysis) -> str | None:
     if g.children_of_tr.get(tr_id):
         return 'children'
     for cid in g.comps_of_go.get(go_id, ()):
@@ -374,8 +377,8 @@ def _strip_blocker(g: sp.SceneGraph, go_id: int, tr_id: int, analysis: ma.Analys
             continue
         if (
             name.startswith('Random')
-            and not ma.as_bool(cd.fields.get('onAwake'), True)
-            and not ma.as_bool(cd.fields.get('onEnable'), True)
+            and not se.as_bool(cd.fields.get('onAwake'), True)
+            and not se.as_bool(cd.fields.get('onEnable'), True)
         ):
             continue
         return name
@@ -405,9 +408,9 @@ def _is_identity_transform(tr_doc) -> bool:
     lp = f.get('m_LocalPosition') or {}
     lr = f.get('m_LocalRotation') or {}
     ls = f.get('m_LocalScale') or {}
-    px, py, pz = ma.as_float(lp.get('x')), ma.as_float(lp.get('y')), ma.as_float(lp.get('z'))
-    qw = ma.as_float(lr.get('w', 1.0))
-    sx, sy, sz = ma.as_float(ls.get('x', 1.0)), ma.as_float(ls.get('y', 1.0)), ma.as_float(ls.get('z', 1.0))
+    px, py, pz = se.as_float(lp.get('x')), se.as_float(lp.get('y')), se.as_float(lp.get('z'))
+    qw = se.as_float(lr.get('w', 1.0))
+    sx, sy, sz = se.as_float(ls.get('x', 1.0)), se.as_float(ls.get('y', 1.0)), se.as_float(ls.get('z', 1.0))
     return (
         (px * px + py * py + pz * pz) < 1e-10
         and abs(abs(qw) - 1.0) < 1e-6
@@ -424,7 +427,7 @@ def _driven(analysis: ma.Analysis, tr_id: int) -> bool:
     return any(r not in STILL_REASONS for r in _reasons(analysis, tr_id))
 
 
-def _bare_for_flatten(g: sp.SceneGraph, go_id: int, drop: bool, merged_mr_ids: set[int]) -> bool:
+def _bare_for_flatten(g: se.SceneGraph, go_id: int, drop: bool, merged_mr_ids: set[int]) -> bool:
     for cid in g.comps_of_go.get(go_id, ()):
         cd = g.by_id.get(cid)
         if cd is None:
@@ -439,7 +442,7 @@ def _bare_for_flatten(g: sp.SceneGraph, go_id: int, drop: bool, merged_mr_ids: s
             mr = g.component(go_id, 23)
             if (
                 not drop
-                or sp.mesh_key(cd.fields.get('m_Mesh')) is not None
+                or mo.mesh_key(cd.fields.get('m_Mesh')) is not None
                 or mr is None
                 or mr.file_id not in merged_mr_ids
             ):
@@ -451,7 +454,7 @@ def _bare_for_flatten(g: sp.SceneGraph, go_id: int, drop: bool, merged_mr_ids: s
 
 
 def _flatten_enemies(
-    g: sp.SceneGraph,
+    g: se.SceneGraph,
     analysis: ma.Analysis,
     referenced: set[int],
     merged_mr_ids: set[int],
@@ -473,7 +476,7 @@ def _flatten_enemies(
             if tid == enemy_tr or tid not in g.by_id:
                 continue
             tr_doc = g.by_id[tid]
-            go_id = ma.as_int(tr_doc.fields['m_GameObject']['fileID'])
+            go_id = se.as_int(tr_doc.fields['m_GameObject']['fileID'])
             go_doc = g.by_id.get(go_id)
             if go_doc is None or not _bare_for_flatten(g, go_id, drop, merged_mr_ids):
                 continue
@@ -528,7 +531,7 @@ def _flatten_enemies(
     return pivots, leaves
 
 
-def _debris_enemies(g: sp.SceneGraph, analysis: ma.Analysis) -> tuple[int, int, int]:
+def _debris_enemies(g: se.SceneGraph, analysis: ma.Analysis) -> tuple[int, int, int]:
     """Offline equivalent of Merge.Debris."""
     variant_scripts = []
     variants = set()
@@ -536,13 +539,13 @@ def _debris_enemies(g: sp.SceneGraph, analysis: ma.Analysis) -> tuple[int, int, 
         if enemy_tr not in g.by_id:
             continue
         for tid in g.subtree_transforms(enemy_tr):
-            gid = ma.as_int(g.by_id[tid].fields['m_GameObject']['fileID'])
+            gid = se.as_int(g.by_id[tid].fields['m_GameObject']['fileID'])
             for cid in g.comps_of_go.get(gid, ()):
                 cd = g.by_id.get(cid)
                 if cd is not None and cd.class_id == 114 and g.script_name(cd) == 'RandomVariant':
                     variant_scripts.append(cd.file_id)
                     for v in cd.fields.get('variants') or []:
-                        vtr = ma.ref_to_tr(g, v)
+                        vtr = se.ref_to_tr(g, v)
                         if vtr:
                             variants.add(vtr)
 
@@ -551,7 +554,7 @@ def _debris_enemies(g: sp.SceneGraph, analysis: ma.Analysis) -> tuple[int, int, 
 
     def collect_tops(tr_id, out):
         for ch in g.children_of_tr.get(tr_id, ()):
-            cgo = ma.as_int(g.by_id[ch].fields['m_GameObject']['fileID'])
+            cgo = se.as_int(g.by_id[ch].fields['m_GameObject']['fileID'])
             if str(g.by_id[cgo].fields.get('m_IsActive', '1')) == '0':
                 out.append(ch)
             else:
@@ -596,7 +599,7 @@ def _debris_enemies(g: sp.SceneGraph, analysis: ma.Analysis) -> tuple[int, int, 
                     if any(r in SCRIPT_SWITCHES for r in _reasons(analysis, t)):
                         why = 'script'
                         break
-                    tgid = ma.as_int(g.by_id[t].fields['m_GameObject']['fileID'])
+                    tgid = se.as_int(g.by_id[t].fields['m_GameObject']['fileID'])
                     if any(
                         cid in g.by_id
                         and g.by_id[cid].class_id == 114
@@ -620,7 +623,7 @@ def _debris_enemies(g: sp.SceneGraph, analysis: ma.Analysis) -> tuple[int, int, 
         g.set_parent(part, holder_tr.file_id, world_position_stays=False)
     g.add_monobehaviour(
         holder_go.file_id,
-        g.script_ref('EnemyDebrisHolder'),
+        _compat_ref(g, 'EnemyDebrisHolder'),
         {
             'parts': [{'fileID': str(p)} for p in parts],
             'parents': [{'fileID': str(p)} for p in parents],
@@ -660,79 +663,12 @@ def _keyword_set(keywords) -> str:
     return ' '.join(sorted({k for k in keywords if k in LIT_KEYWORDS}))
 
 
-def _load_source_texture(g: sp.SceneGraph, tex_ref, tex_cache: dict):
-    """Load source PNG/JPG texture as (rgba_f32, clamp_u, clamp_v, point, filter_mode), or (None, why)."""
-    key = sp.mesh_key(tex_ref)
-    if key is None:
-        return None, None
-    if key in tex_cache:
-        return tex_cache[key]
-    guid, _fid = key
-    if guid is None:
-        tex_cache[key] = (None, 'unreadable local texture')
-        return tex_cache[key]
-    asset = g.info.db.by_guid.get(guid)
-    if asset is None:
-        tex_cache[key] = (None, f'unreadable texture {guid}')
-        return tex_cache[key]
-    path = g.info.project / asset.path
-    ext = path.suffix.lower()
-    if ext not in ('.png', '.jpg', '.jpeg') or not path.is_file():
-        tex_cache[key] = (None, f'unreadable texture {path.stem}')
-        return tex_cache[key]
-    meta_path = Path(f'{path}.meta')
-    settings = textures.meta(meta_path) if meta_path.is_file() else {}
-    ts = settings.get('textureSettings') or {}
-    wrap_u = ma.as_int(ts.get('nWrapU', ts.get('wrapU', ts.get('wrapMode', 0))))
-    wrap_v = ma.as_int(ts.get('nWrapV', ts.get('wrapV', ts.get('wrapMode', 0))))
-    if wrap_u in (2, 3) or wrap_v in (2, 3):  # Mirror / MirrorOnce
-        tex_cache[key] = (None, f'mirror texture {path.stem}')
-        return tex_cache[key]
-    filt = ma.as_int(ts.get('filterMode', 1))
-    if filt < 0:
-        filt = 1
-    rgba_u8 = textures.load_rgba(path)  # bottom-row-first (H, W, 4) uint8
-    rgba_f = rgba_u8.astype(np.float32) / 255.0
-    val = ((rgba_f, wrap_u == 1, wrap_v == 1, filt == 0, filt), None)
-    tex_cache[key] = val
-    return val
-
-
-def _sample_source_grid(src, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Vectorized Unity bilinear/point texture sampler on bottom-row-first (H, W, 4) float32 array."""
-    rgba, clamp_u, clamp_v, point, _filt = src
-    h, w = rgba.shape[:2]
-
-    def wrap(i, n, clamp):
-        return np.clip(i, 0, n - 1) if clamp else np.mod(i, n)
-
-    if point:
-        px = wrap(np.floor(u * w).astype(np.int64), w, clamp_u)
-        py = wrap(np.floor(v * h).astype(np.int64), h, clamp_v)
-        return rgba[py, px]
-    x = u * w - 0.5
-    y = v * h - 0.5
-    x0 = np.floor(x).astype(np.int64)
-    y0 = np.floor(y).astype(np.int64)
-    fx = (x - x0)[..., None]
-    fy = (y - y0)[..., None]
-    xa = wrap(x0, w, clamp_u)
-    xb = wrap(x0 + 1, w, clamp_u)
-    ya = wrap(y0, h, clamp_v)
-    yb = wrap(y0 + 1, h, clamp_v)
-    a = rgba[ya, xa]
-    b = rgba[ya, xb]
-    c = rgba[yb, xa]
-    d = rgba[yb, xb]
-    return (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (c * (1.0 - fx) + d * fx) * fy
-
-
 def _up4(n: int) -> int:
     return (n + 3) & ~3
 
 
 def _atlas_merged(
-    g: sp.SceneGraph,
+    g: se.SceneGraph,
     scene_name: str,
     label: str,
     created_gos: list[int],
@@ -750,10 +686,10 @@ def _atlas_merged(
         mr = g.component(go_id, 23)
         if mf is None or mr is None:
             continue
-        mkey = sp.mesh_key(mf.fields.get('m_Mesh'))
+        mkey = mo.mesh_key(mf.fields.get('m_Mesh'))
         if mkey is None:
             continue
-        rel = sp.load_mesh_release(g, mkey, mesh_cache)
+        rel = mo.load_mesh_release(g, mkey, mesh_cache)
         if rel is None:
             continue
         mats = mr.fields.get('m_Materials') or []
@@ -769,11 +705,11 @@ def _atlas_merged(
     for _go_id, _mf, mr, _mkey, rel in renderers:
         mats = mr.fields.get('m_Materials') or []
         submeshes_before += len(mats)
-        pos, _nrm, _tan, _col, uv0, _uv1, subs, _topos, _ch = sp.mesh_extract_attrs(rel)
+        pos, _nrm, _tan, _col, uv0, _uv1, subs, _topos, _ch = mo.mesh_extract_attrs(rel)
         if uv0 is None or len(uv0) != len(pos):
             uv0 = np.zeros((len(pos), 2), dtype=np.float32)
         for s, mref in enumerate(mats):
-            mk = sp.mesh_key(mref)
+            mk = mo.mesh_key(mref)
             if mk is None:
                 continue
             tile = tiles.get(mk)
@@ -797,12 +733,12 @@ def _atlas_merged(
         if tile['uv_min'][0] > tile['uv_max'][0]:
             tile['why'] = 'no vertices'
             continue
-        mrel = sp.clone_material_release(g, tile['mref'])
+        mrel = mo.clone_material_release(g, tile['mref'])
         if mrel is None:
             tile['why'] = 'no material'
             continue
         tile['mrel'] = mrel
-        sname, sq = sp.shader_info(g, mrel.get('m_Shader'), shader_cache)
+        sname, sq = mo.shader_info(g, mrel.get('m_Shader'), shader_cache)
         if sname not in ('CrowVita/Lit', 'Standard'):
             tile['why'] = f'shader {sname}'
             continue
@@ -828,7 +764,7 @@ def _atlas_merged(
         if detailed and floats.get('_UVSec', 0.0) > 0.5:
             tile['why'] = 'detail on uv1'
             continue
-        if detailed and sp.mesh_key((texenvs.get('_DetailMask') or {}).get('m_Texture')) is not None:
+        if detailed and mo.mesh_key((texenvs.get('_DetailMask') or {}).get('m_Texture')) is not None:
             tile['why'] = 'detail mask'
             continue
 
@@ -839,14 +775,14 @@ def _atlas_merged(
             return (float(sc['x']), float(sc['y']), float(of['x']), float(of['y']))
 
         main_tex_ref = (texenvs.get('_MainTex') or {}).get('m_Texture')
-        main_src, why = _load_source_texture(g, main_tex_ref, tex_cache)
+        main_src, why = mo.load_source_texture(g, main_tex_ref, tex_cache)
         if why is not None:
             tile['why'] = why
             continue
         detail_src = None
         detail_st = (1.0, 1.0, 0.0, 0.0)
         if detailed:
-            detail_src, why = _load_source_texture(
+            detail_src, why = mo.load_source_texture(
                 g, (texenvs.get('_DetailAlbedoMap') or {}).get('m_Texture'), tex_cache
             )
             if why is not None:
@@ -855,7 +791,7 @@ def _atlas_merged(
             detail_st = st_of('_DetailAlbedoMap')
         gloss_src = None
         if has_gloss:
-            gloss_src, why = _load_source_texture(
+            gloss_src, why = mo.load_source_texture(
                 g, (texenvs.get('_MetallicGlossMap') or {}).get('m_Texture'), tex_cache
             )
             if why is not None:
@@ -966,7 +902,7 @@ def _atlas_merged(
             sum(
                 1
                 for mref in (mr.fields.get('m_Materials') or [])
-                if sp.mesh_key(mref) in tiles and tiles[sp.mesh_key(mref)].get('key') == gkey
+                if mo.mesh_key(mref) in tiles and tiles[mo.mesh_key(mref)].get('key') == gkey
             )
             > 1
             for _go, _mf, mr, _mk, _rel in renderers
@@ -1039,14 +975,14 @@ def _atlas_merged(
         if t['main'] is None:
             main_c = np.ones((fh, fw, 4), dtype=np.float32)
         else:
-            main_c = _sample_source_grid(t['main'], u * ms[0] + ms[2], v * ms[1] + ms[3])
+            main_c = mo.sample_source_grid(t['main'], u * ms[0] + ms[2], v * ms[1] + ms[3])
         alb = main_c * t['color'][None, None, :]
         if t['detailed']:
             if t['detail'] is None:
                 det_c = np.array([0.5, 0.5, 0.5, 1.0], dtype=np.float32)
             else:
                 ds = t['detail_st']
-                det_c = _sample_source_grid(t['detail'], u * ds[0] + ds[2], v * ds[1] + ds[3])
+                det_c = mo.sample_source_grid(t['detail'], u * ds[0] + ds[2], v * ds[1] + ds[3])
             alb[:, :, :3] *= det_c[..., :3] * 2.0
         alb_u8 = np.clip(np.round(alb * 255.0), 0, 255).astype(np.uint8)
         y0 = t['y'] - TILE_PAD
@@ -1057,7 +993,7 @@ def _atlas_merged(
                 if t['gloss'] is None:
                     gc = np.ones((fh, fw, 4), dtype=np.float32)
                 else:
-                    gc = _sample_source_grid(t['gloss'], u * ms[0] + ms[2], v * ms[1] + ms[3])
+                    gc = mo.sample_source_grid(t['gloss'], u * ms[0] + ms[2], v * ms[1] + ms[3])
                 gl = np.zeros((fh, fw, 4), dtype=np.float32)
                 gl[:, :, 0] = gc[:, :, 0]
                 gl[:, :, 3] = gc[:, :, 3] * t['gloss_scale']
@@ -1068,7 +1004,7 @@ def _atlas_merged(
             gloss_img[y0 : y0 + fh, x0 : x0 + fw] = np.clip(np.round(gl * 255.0), 0, 255).astype(np.uint8)
 
     filt_mode = atlas_tiles[0]['filter']
-    tex_dict, dxt_bytes = sp.make_atlas_texture_release(f'CrowEnemyAtlas {label}', albedo_img, alpha, filt_mode)
+    tex_dict, dxt_bytes = mo.make_atlas_texture_release(f'CrowEnemyAtlas {label}', albedo_img, alpha, filt_mode)
     atlas_fid = g.sc.add_synthetic(28, tex_dict, stream_data=dxt_bytes)
 
     gloss_fid = 0
@@ -1078,7 +1014,7 @@ def _atlas_merged(
         half = np.zeros((height // 2, width // 2, 4), dtype=np.uint8)
         half[:, :, 0] = ((g4[:, :, :, :, 0].sum(axis=(1, 3)) + 2) // 4).astype(np.uint8)
         half[:, :, 3] = ((g4[:, :, :, :, 3].sum(axis=(1, 3)) + 2) // 4).astype(np.uint8)
-        gtex_dict, gdxt_bytes = sp.make_atlas_texture_release(f'CrowEnemyAtlas {label} metallic', half, True, filt_mode)
+        gtex_dict, gdxt_bytes = mo.make_atlas_texture_release(f'CrowEnemyAtlas {label} metallic', half, True, filt_mode)
         gloss_fid = g.sc.add_synthetic(28, gtex_dict, stream_data=gdxt_bytes)
 
     # Create synthetic Material per group
@@ -1089,7 +1025,7 @@ def _atlas_merged(
         gloss = group_gloss[gkey]
         first = grp[0]
         made += 1
-        mrel = sp.clone_material_release(g, first['mref'])
+        mrel = mo.clone_material_release(g, first['mref'])
         mrel['m_Name'] = f'CrowEnemyAtlas {label} {made}'
         kws = [k for k in first['kws'] if k not in ('_DETAIL_MULX2', '_METALLICGLOSSMAP')]
         if gloss:
@@ -1158,10 +1094,10 @@ def _atlas_merged(
 
     # Rewrite UVs and collapse submeshes on each merged renderer
     changed = submeshes_after = 0
-    atlas_rec_script = g.script_ref('EnemyAtlasRecord') if ab else None
+    atlas_rec_script = _compat_ref(g, 'EnemyAtlasRecord') if ab else None
     for go_id, mf, mr, _mkey, rel in renderers:
         mats = list(mr.fields.get('m_Materials') or [])
-        pos, nrm, tan, col, uv0, uv1, subs, _topos, _ch = sp.mesh_extract_attrs(rel)
+        pos, nrm, tan, col, uv0, uv1, subs, _topos, _ch = mo.mesh_extract_attrs(rel)
         vcount = len(pos)
         if uv0 is None or len(uv0) != vcount:
             uv0 = np.zeros((vcount, 2), dtype=np.float32)
@@ -1173,11 +1109,11 @@ def _atlas_merged(
         conflict = False
         for s, mref in enumerate(mats):
             idxs = subs[s]
-            mk = sp.mesh_key(mref)
+            mk = mo.mesh_key(mref)
             tile = tiles.get(mk)
             atlased = tile is not None and 'atlas_mat_ref' in tile
             target_ref = tile['atlas_mat_ref'] if atlased else mref
-            target_key = sp.mesh_key(target_ref)
+            target_key = mo.mesh_key(target_ref)
             if atlased and len(idxs):
                 uniq_v = np.unique(idxs)
                 for v in uniq_v:
@@ -1210,7 +1146,7 @@ def _atlas_merged(
             submeshes_after += len(mats)
             continue
         merged_subs = [np.concatenate(parts, axis=0) if parts else np.zeros(0, dtype=np.int32) for parts in new_indices]
-        rebuilt = sp.make_mesh_release_full(
+        rebuilt = mo.make_mesh_release(
             f'{rel["m_Name"]} atlas',
             pos,
             merged_subs,
@@ -1237,7 +1173,7 @@ def _atlas_merged(
         mf.fields['m_Mesh'] = {'fileID': str(new_mesh_fid)}
         mr.fields['m_Materials'] = [dict(m) for m in new_mats]
         if not ab:
-            old_fid = ma.local_fid(old_mesh_ref)
+            old_fid = se.local_fid(old_mesh_ref)
             if old_fid and old_fid in g.sc.synthetic:
                 g.sc.synthetic.pop(old_fid, None)
         changed += 1
@@ -1254,7 +1190,7 @@ def _atlas_merged(
 # --------------------------------------------------------------------------- Pass 0a: MergeScenes (Merge.Process)
 
 
-def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
+def merge_scene(g: se.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
     """Offline CrowMergeScenes.MergeScene (compat/Merge.cs + compat/MergeEnemies.cs)."""
     if mode == 'off' or g.name in sp.SKIPPED_SCENES:
         return
@@ -1288,17 +1224,17 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
     for d in g.sc.docs:
         if d.class_id != 108:
             continue
-        ltype = ma.as_int(d.fields.get('m_Type', 2))  # 0=Spot, 2=Point
+        ltype = se.as_int(d.fields.get('m_Type', 2))  # 0=Spot, 2=Point
         if ltype not in (0, 2):
             continue
-        if ma.as_int(d.fields.get('m_RenderMode', 0)) == 2:
+        if se.as_int(d.fields.get('m_RenderMode', 0)) == 2:
             continue
-        lgo = ma.as_int(d.fields['m_GameObject']['fileID'])
+        lgo = se.as_int(d.fields['m_GameObject']['fileID'])
         ltr = g.tr_of_go.get(lgo, 0)
         if not ltr:
             continue
         lpos = g.world_matrix(ltr, wcache)[:3, 3]
-        lrange = ma.as_float(d.fields.get('m_Range', 10.0))
+        lrange = se.as_float(d.fields.get('m_Range', 10.0))
         lights.append((d.file_id, lpos, lrange * lrange))
 
     groups: dict[str, list[dict]] = {}
@@ -1307,7 +1243,7 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
     for mr in list(g.sc.docs):
         if mr.class_id != 23 or str(mr.fields.get('m_Enabled', '1')) == '0':
             continue
-        go_id = ma.as_int(mr.fields['m_GameObject']['fileID'])
+        go_id = se.as_int(mr.fields['m_GameObject']['fileID'])
         tr_id = g.tr_of_go.get(go_id, 0)
         if not tr_id:
             continue
@@ -1315,20 +1251,20 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
         if why is not None:
             continue
         mf = g.component(go_id, 33)
-        mkey = sp.mesh_key(mf.fields.get('m_Mesh')) if mf is not None else None
-        rel = sp.load_mesh_release(g, mkey, mesh_cache) if mkey is not None else None
+        mkey = mo.mesh_key(mf.fields.get('m_Mesh')) if mf is not None else None
+        rel = mo.load_mesh_release(g, mkey, mesh_cache) if mkey is not None else None
         mats = mr.fields.get('m_Materials') or []
         enemy = analysis.enemy_like(tr_id)
         if rel is None or int(rel['m_VertexData']['m_VertexCount']) == 0:
             continue
-        if ma.as_int((mr.fields.get('m_StaticBatchInfo') or {}).get('subMeshCount', 0)) > 0:
+        if se.as_int((mr.fields.get('m_StaticBatchInfo') or {}).get('subMeshCount', 0)) > 0:
             continue
-        lm_idx = ma.as_int(mr.fields.get('m_LightmapIndex', 65535))
+        lm_idx = se.as_int(mr.fields.get('m_LightmapIndex', 65535))
         if 0 <= lm_idx < 65534:
             continue
         if len(mats) != len(rel['m_SubMeshes']):
             continue
-        if ma.local_fid(mr.fields.get('m_ProbeAnchor')) != 0:
+        if se.local_fid(mr.fields.get('m_ProbeAnchor')) != 0:
             continue
         vcount = int(rel['m_VertexData']['m_VertexCount'])
         if vcount > (ENEMY_MAX_PART_VERTICES if enemy else max_part_verts):
@@ -1337,7 +1273,7 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
             continue
         bad_mat = False
         for mref in mats:
-            minfo = sp.material_info(g, mref, mat_cache, shader_cache)
+            minfo = mo.material_info(g, mref, mat_cache, shader_cache)
             if minfo is None:
                 bad_mat = True
                 break
@@ -1346,30 +1282,30 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
                 bad_mat = True
                 break
             mrel_shader = None
-            mk = sp.mesh_key(mref)
+            mk = mo.mesh_key(mref)
             mat_name_cache[mk] = mname
             if mk[0] is not None:
                 a = g.info.db.by_guid.get(mk[0])
                 if a is not None and a.is_yaml and mk[1] in a.docs:
                     mrel_shader = a.docs[mk[1]].fields.get('m_Shader')
-            if mrel_shader is not None and sp.shader_disable_batching(g, mrel_shader, batch_cache):
+            if mrel_shader is not None and mo.shader_disable_batching(g, mrel_shader, batch_cache):
                 bad_mat = True
                 break
         if bad_mat:
             continue
 
-        ch_str = sp.mesh_channels_str(rel)
+        ch_str = mo.mesh_channels_str(rel)
         if enemy:
             common = f'E|{_draw_key(g, anchor, mr)}|{ch_str}'
         else:
-            bmin, bmax = ma.renderer_world_bounds(g, tr_id, rel, wcache)
+            bmin, bmax = mo.renderer_world_bounds(g, tr_id, rel, wcache)
             lit = ''.join(f'{lid},' for lid, lpos, lr2 in lights if _sqr_dist_aabb_point(bmin, bmax, lpos) <= lr2)
             ctr = (bmin + bmax) * 0.5
             cell = f'{math.floor(ctr[0] / CELL_SIZE)},{math.floor(ctr[1] / CELL_SIZE)},{math.floor(ctr[2] / CELL_SIZE)}'
             common = f'{_draw_key(g, anchor, mr)}|{ch_str}|{lit}|{cell}'
 
         for s, mref in enumerate(mats):
-            mk = sp.mesh_key(mref)
+            mk = mo.mesh_key(mref)
             key = common if enemy else f'{mk}|{common}'
             groups.setdefault(key, []).append(
                 {
@@ -1434,7 +1370,7 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
     # Apply merge
     for comb in analysis.enemy_combiners:
         comb.fields['m_Enabled'] = '0'
-    merged_script = g.script_ref('MergedRenderer')
+    merged_script = _compat_ref(g, 'MergedRenderer')
     created_gos = []
     verts_total = bytes_total = 0
     for grp in merging:
@@ -1482,9 +1418,9 @@ def merge_scene(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
             if sn in ('PlayMakerFSM', 'MergedRenderer'):
                 continue
             refs = []
-            ma.collect_local_refs(d.fields, refs)
+            se.collect_local_refs(d.fields, refs)
             for fid in refs:
-                tid = ma.ref_to_tr(g, {'fileID': str(fid)})
+                tid = se.ref_to_tr(g, {'fileID': str(fid)})
                 if tid:
                     referenced.add(tid)
         if flatten_mode != 'off':
@@ -1520,7 +1456,7 @@ def _mover_reason(reason: str) -> bool:
     return reason in MOVER_REASONS or reason.startswith('DOTweenTransform')
 
 
-def _split_way(g: sp.SceneGraph, tr_id: int, analysis: ma.Analysis, size: int, movers: bool) -> tuple[bool, bool]:
+def _split_way(g: se.SceneGraph, tr_id: int, analysis: ma.Analysis, size: int, movers: bool) -> tuple[bool, bool]:
     """Return (can_pass, switched)."""
     mark = analysis.marks.get(tr_id, ma.Mark.NONE)
     if mark & (ma.Mark.ANCHOR | ma.Mark.EXCLUDE | ma.Mark.NO_CHILD):
@@ -1537,13 +1473,13 @@ def _split_way(g: sp.SceneGraph, tr_id: int, analysis: ma.Analysis, size: int, m
     tr_doc = g.by_id.get(tr_id)
     if tr_doc is None or tr_doc.class_id == 224:  # RectTransform
         return False, False
-    go_id = ma.as_int(tr_doc.fields['m_GameObject']['fileID'])
+    go_id = se.as_int(tr_doc.fields['m_GameObject']['fileID'])
     if g.component(go_id, 198) is not None:  # ParticleSystem
         return False, False
     return True, False
 
 
-def _is_split_mover(g: sp.SceneGraph, tr_id: int, analysis: ma.Analysis) -> bool:
+def _is_split_mover(g: se.SceneGraph, tr_id: int, analysis: ma.Analysis) -> bool:
     mark = analysis.marks.get(tr_id, ma.Mark.NONE)
     if not mark or (mark & ma.Mark.EXCLUDE):
         return False
@@ -1558,24 +1494,24 @@ def _is_split_mover(g: sp.SceneGraph, tr_id: int, analysis: ma.Analysis) -> bool
     tr_doc = g.by_id.get(tr_id)
     if tr_doc is None or tr_doc.class_id == 224:
         return False
-    go_id = ma.as_int(tr_doc.fields['m_GameObject']['fileID'])
+    go_id = se.as_int(tr_doc.fields['m_GameObject']['fileID'])
     return g.component(go_id, 198) is None
 
 
-def split_scene(g: sp.SceneGraph, mode: str, mesh_cache: dict):
+def split_scene(g: se.SceneGraph, mode: str, mesh_cache: dict):
     """Offline CrowMergeScenes Split (tools/downgrade/compat/MergeSplit.cs)."""
     if mode == 'off' or g.name in sp.SKIPPED_SCENES:
         return
     movers = mode == 'movers'
     analysis = ma.analyze(g, bake=False, player_rules=False, collect_references=False, mesh_cache=mesh_cache)
-    split_part_script = g.script_ref('SplitPart')
-    split_holder_script = g.script_ref('SplitHolder')
+    split_part_script = _compat_ref(g, 'SplitPart')
+    split_holder_script = _compat_ref(g, 'SplitHolder')
 
     parts = held = skewed = off = moving = moved_trs = before_trs = 0
     for root_tr in list(g.root_transforms()):
         if root_tr not in g.by_id:
             continue
-        root_go = ma.as_int(g.by_id[root_tr].fields['m_GameObject']['fileID'])
+        root_go = se.as_int(g.by_id[root_tr].fields['m_GameObject']['fileID'])
         if any(
             cid in g.by_id and g.by_id[cid].class_id == 114 and g.script_name(g.by_id[cid]) == 'EnemyDebrisHolder'
             for cid in g.comps_of_go.get(root_go, ())
@@ -1639,7 +1575,7 @@ def split_scene(g: sp.SceneGraph, mode: str, mesh_cache: dict):
                 continue
             is_mover = part_tr in mover_cuts
             mover_size = size[idx_of[part_tr]]
-            part_go_id = ma.as_int(g.by_id[part_tr].fields['m_GameObject']['fileID'])
+            part_go_id = se.as_int(g.by_id[part_tr].fields['m_GameObject']['fileID'])
             part_name = str(g.by_id[part_go_id].fields.get('m_Name', ''))
 
             if is_mover:
@@ -1662,7 +1598,7 @@ def split_scene(g: sp.SceneGraph, mode: str, mesh_cache: dict):
             rot = dict(tr_doc.fields.get('m_LocalRotation') or {'x': '0', 'y': '0', 'z': '0', 'w': '1'})
             scl = dict(tr_doc.fields.get('m_LocalScale') or {'x': '1', 'y': '1', 'z': '1'})
             active = str(go_doc.fields.get('m_IsActive', '1')) != '0'
-            parent_go = ma.as_int(g.by_id[parent_tr].fields['m_GameObject']['fileID'])
+            parent_go = se.as_int(g.by_id[parent_tr].fields['m_GameObject']['fileID'])
             switch_off = active and (is_held or not g.active_in_hierarchy(parent_go))
             if switch_off:
                 go_doc.fields['m_IsActive'] = '0'
@@ -1684,17 +1620,17 @@ def split_scene(g: sp.SceneGraph, mode: str, mesh_cache: dict):
 
             holder_id = 0
             if is_held:
-                lp_t = (ma.as_float(pos.get('x')), ma.as_float(pos.get('y')), ma.as_float(pos.get('z')))
+                lp_t = (se.as_float(pos.get('x')), se.as_float(pos.get('y')), se.as_float(pos.get('z')))
                 lr_t = (
-                    ma.as_float(rot.get('x')),
-                    ma.as_float(rot.get('y')),
-                    ma.as_float(rot.get('z')),
-                    ma.as_float(rot.get('w', 1.0)),
+                    se.as_float(rot.get('x')),
+                    se.as_float(rot.get('y')),
+                    se.as_float(rot.get('z')),
+                    se.as_float(rot.get('w', 1.0)),
                 )
                 ls_t = (
-                    ma.as_float(scl.get('x', 1.0)),
-                    ma.as_float(scl.get('y', 1.0)),
-                    ma.as_float(scl.get('z', 1.0)),
+                    se.as_float(scl.get('x', 1.0)),
+                    se.as_float(scl.get('y', 1.0)),
+                    se.as_float(scl.get('z', 1.0)),
                 )
                 place_go, _place_tr = g.add_game_object(
                     f'{go_doc.fields["m_Name"]} (split)',
@@ -1748,7 +1684,7 @@ def _player_uses_dir(project: Path) -> Path:
     return project.parent / 'player-uses'
 
 
-def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
+def player_merge_pass(g: se.SceneGraph, mode: str, switches: dict, mesh_cache: dict):
     """Offline CrowPlayerMerge (tools/downgrade/unity/PlayerMerge.cs + compat/PlayerMerge.cs)."""
     if mode == 'off':
         return
@@ -1808,7 +1744,7 @@ def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: d
     for d in g.sc.docs:
         if d.class_id not in (4, 224):
             continue
-        go_id = ma.as_int(d.fields['m_GameObject']['fileID'])
+        go_id = se.as_int(d.fields['m_GameObject']['fileID'])
         go = g.by_id.get(go_id)
         if go is None:
             continue
@@ -1829,7 +1765,7 @@ def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: d
     for mr in list(g.sc.docs):
         if mr.class_id != 23 or str(mr.fields.get('m_Enabled', '1')) == '0':
             continue
-        go_id = ma.as_int(mr.fields['m_GameObject']['fileID'])
+        go_id = se.as_int(mr.fields['m_GameObject']['fileID'])
         tr_id = g.tr_of_go.get(go_id, 0)
         if not tr_id:
             continue
@@ -1839,19 +1775,19 @@ def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: d
         if g.layer_of(go_id) == UI_LAYER:
             continue
         mf = g.component(go_id, 33)
-        mkey = sp.mesh_key(mf.fields.get('m_Mesh')) if mf is not None else None
-        rel = sp.load_mesh_release(g, mkey, mesh_cache) if mkey is not None else None
+        mkey = mo.mesh_key(mf.fields.get('m_Mesh')) if mf is not None else None
+        rel = mo.load_mesh_release(g, mkey, mesh_cache) if mkey is not None else None
         mats = mr.fields.get('m_Materials') or []
         if rel is None or int(rel['m_VertexData']['m_VertexCount']) == 0:
             continue
-        if ma.as_int((mr.fields.get('m_StaticBatchInfo') or {}).get('subMeshCount', 0)) > 0:
+        if se.as_int((mr.fields.get('m_StaticBatchInfo') or {}).get('subMeshCount', 0)) > 0:
             continue
-        lm_idx = ma.as_int(mr.fields.get('m_LightmapIndex', 65535))
+        lm_idx = se.as_int(mr.fields.get('m_LightmapIndex', 65535))
         if 0 <= lm_idx < 65534:
             continue
         if len(mats) != len(rel['m_SubMeshes']):
             continue
-        if ma.local_fid(mr.fields.get('m_ProbeAnchor')) != 0:
+        if se.local_fid(mr.fields.get('m_ProbeAnchor')) != 0:
             continue
         if int(rel['m_VertexData']['m_VertexCount']) > ENEMY_MAX_PART_VERTICES:
             continue
@@ -1859,11 +1795,11 @@ def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: d
             continue
         bad_mat = False
         for mref in mats:
-            minfo = sp.material_info(g, mref, mat_cache, shader_cache)
+            minfo = mo.material_info(g, mref, mat_cache, shader_cache)
             if minfo is None or minfo[2] > 2500:
                 bad_mat = True
                 break
-            mk = sp.mesh_key(mref)
+            mk = mo.mesh_key(mref)
             mat_name_cache[mk] = minfo[0]
             if mk[0] is not None:
                 a = g.info.db.by_guid.get(mk[0])
@@ -1871,14 +1807,14 @@ def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: d
                     a is not None
                     and a.is_yaml
                     and mk[1] in a.docs
-                    and sp.shader_disable_batching(g, a.docs[mk[1]].fields.get('m_Shader'), batch_cache)
+                    and mo.shader_disable_batching(g, a.docs[mk[1]].fields.get('m_Shader'), batch_cache)
                 ):
                     bad_mat = True
                     break
         if bad_mat:
             continue
 
-        common = f'P|{_draw_key(g, anchor, mr)}|{sp.mesh_channels_str(rel)}'
+        common = f'P|{_draw_key(g, anchor, mr)}|{mo.mesh_channels_str(rel)}'
         for s, mref in enumerate(mats):
             groups.setdefault(common, []).append(
                 {
@@ -1893,7 +1829,7 @@ def player_merge_pass(g: sp.SceneGraph, mode: str, switches: dict, mesh_cache: d
             )
 
     merging = [grp for grp in groups.values() if len({s['mr'].file_id for s in grp}) > 1]
-    merged_script = g.script_ref('MergedRenderer')
+    merged_script = _compat_ref(g, 'MergedRenderer')
     merged_mrs = set()
     created_gos = []
     verts_total = bytes_total = 0
