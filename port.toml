@@ -62,3 +62,15 @@ extra_python_modules = { av = "PyAV" }
 "bg0.png" = { source = "hero.jpg" }
 "gate.png" = { source = "capsule.jpg" }
 "pic0.png" = { source = "capsule.jpg" }
+
+[trophies]
+# np_comm_id defaults to "<[vita] title_id>_00" ("CROW00001_00")
+# Names, descriptions, hidden flags, global unlock percentages and icons are fetched from Steam (app 1996010)
+# at build time into work/trophies/. Stable key->id assignments live in trophies.lock so shipped IDs (1..15)
+# never shift.
+policy = "large"
+detail = "Trophies for Crow Country."
+
+[trophies.platinum]
+name = "Crow Country Platinum"
+detail = "Unlock every trophy in Crow Country."

@@ -249,6 +249,76 @@ partial class DowngradeAssemblies
         return count;
     }
 
+    // PS Vita trophies (vita-port-kit docs/trophies.md):
+    // CrowCountryAchievements polls PlayMakerGlobals "TrophyArray" [1..15] every 31 frames and calls
+    // UnlockIfNot(id) for set entries.
+    // 1. In Update(): remove the PlatformAPI.api readiness check and initial stubbed IsAchievementComplete
+    //    loop so both Steam and GOG builds poll TrophyArray with Facepunch.Steamworks and GalaxyCSharp stubbed.
+    // 2. In UnlockIfNot(int id): replace the stubbed PlatformAPI.api.SubmitAchievement path with
+    //      if (_alreadyUnlocked[id]) return;
+    //      _alreadyUnlocked[id] = true;
+    //      CrowCompat.Trophies.Unlock(GetIDString(id));
+    //    On Windows builds, Trophies.Unlock is a no-op; on PS Vita it queues the unlock and deduplicates
+    //    against the console's trophy database.
+    static int RouteAchievements(ModuleDefinition module)
+    {
+        TypeDefinition type = GameType(module, "com.sfbgames.crowcountry.CrowCountryAchievements");
+        if (type == null) return 0;
+
+        MethodDefinition update = type.Methods.Single(m => m.Name == "Update" && m.Parameters.Count == 0 && m.HasBody);
+        var instructions = update.Body.Instructions;
+        Instruction setChecked = instructions.Single(i => i.OpCode == OpCodes.Stfld &&
+            i.Operand is FieldReference && ((FieldReference)i.Operand).Name == "_checkedUnlocked");
+        Instruction pollStart = setChecked.Next;
+        if (pollStart == null || pollStart.OpCode != OpCodes.Ldarg_0 || pollStart.Next == null ||
+            pollStart.Next.OpCode != OpCodes.Ldarg_0 || pollStart.Next.Next == null ||
+            pollStart.Next.Next.OpCode != OpCodes.Ldfld ||
+            !(pollStart.Next.Next.Operand is FieldReference) ||
+            ((FieldReference)pollStart.Next.Next.Operand).Name != "_achieveCheckTick" ||
+            update.Body.ExceptionHandlers.Count != 0)
+            throw new System.Exception("CrowCountryAchievements.Update does not have the expected shape");
+        int cut = instructions.IndexOf(pollStart);
+        for (int i = cut; i < instructions.Count; i++)
+        {
+            var target = instructions[i].Operand as Instruction;
+            if (target != null && instructions.IndexOf(target) < cut)
+                throw new System.Exception("CrowCountryAchievements.Update branches back into removed PlatformAPI prologue");
+        }
+        ILProcessor updateIl = update.Body.GetILProcessor();
+        for (int i = 0; i < cut; i++)
+            updateIl.Remove(instructions[0]);
+
+        MethodDefinition unlock = type.Methods.Single(m => m.Name == "UnlockIfNot" && m.Parameters.Count == 1 &&
+            m.Parameters[0].ParameterType.FullName == "System.Int32" && m.HasBody);
+        FieldDefinition alreadyUnlocked = type.Fields.Single(f => f.Name == "_alreadyUnlocked");
+        MethodDefinition getIdString = type.Methods.Single(m => m.Name == "GetIDString" && m.Parameters.Count == 1 &&
+            m.Parameters[0].ParameterType.FullName == "System.Int32");
+        MethodReference trophyUnlock = CompatMethod(module, "Trophies", "Unlock");
+
+        unlock.Body.Instructions.Clear();
+        unlock.Body.Variables.Clear();
+        unlock.Body.ExceptionHandlers.Clear();
+        ILProcessor il = unlock.Body.GetILProcessor();
+        Instruction doUnlock = il.Create(OpCodes.Ldarg_0);
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldfld, alreadyUnlocked));
+        il.Append(il.Create(OpCodes.Ldarg_1));
+        il.Append(il.Create(OpCodes.Ldelem_U1));
+        il.Append(il.Create(OpCodes.Brfalse, doUnlock));
+        il.Append(il.Create(OpCodes.Ret));
+        il.Append(doUnlock);
+        il.Append(il.Create(OpCodes.Ldfld, alreadyUnlocked));
+        il.Append(il.Create(OpCodes.Ldarg_1));
+        il.Append(il.Create(OpCodes.Ldc_I4_1));
+        il.Append(il.Create(OpCodes.Stelem_I1));
+        il.Append(il.Create(OpCodes.Ldarg_0));
+        il.Append(il.Create(OpCodes.Ldarg_1));
+        il.Append(il.Create(OpCodes.Call, getIdString));
+        il.Append(il.Create(OpCodes.Call, trophyUnlock));
+        il.Append(il.Create(OpCodes.Ret));
+        return 2;
+    }
+
     // typeof(T) in PlayMaker (ldtoken T; Type.GetTypeFromHandle) becomes CrowCompat TypeOf<T>.Type, a
     // static field read. IL2CPP's GetTypeFromHandle takes a lock and searches a hash table on every
     // call, and ActionData.LoadActionField, which sets each parameter of each action as an FSM is
