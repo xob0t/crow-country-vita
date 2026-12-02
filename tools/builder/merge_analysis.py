@@ -5,12 +5,26 @@ Direct offline YAML equivalent of:
   - tools/downgrade/compat/PlayerMerge.cs (KnownPlayer, ReadOnlyActions, FindNames, PlayerUses, RandomAnchors)
 """
 
-import math
-import struct
 from enum import IntFlag
 
 import numpy as np
 import scene_passes as sp
+
+from vitakit.builder import mesh_ops as mo
+from vitakit.builder.scene_edit import (
+    SceneGraph,
+    UnityRandom,
+    as_bool,
+    as_float,
+    as_int,
+    collect_local_refs,
+    euler_to_quat,
+    hex_bytes,
+    hex_i32_list,
+    local_fid,
+    quat_to_euler_deg,
+    ref_to_tr,
+)
 
 # --------------------------------------------------------------------------- Constants & sets
 
@@ -221,108 +235,11 @@ MAX_PART_VERTICES_DEFAULT = 500
 # --------------------------------------------------------------------------- Helpers
 
 
-def as_bool(val, default=False) -> bool:
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    return str(val).strip() not in ('0', 'false', 'False', '')
-
-
-def as_float(val, default=0.0) -> float:
-    if val is None:
-        return default
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
-
-
-def as_int(val, default=0) -> int:
-    if val is None:
-        return default
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
-
-
-def _hex_bytes(val) -> list[int]:
-    if isinstance(val, str):
-        s = val.strip()
-        return list(bytes.fromhex(s)) if s else []
-    if isinstance(val, (bytes, bytearray)):
-        return list(val)
-    return [int(x) for x in (val or ())]
-
-
-def _hex_i32_list(val) -> list[int]:
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return []
-        raw = bytes.fromhex(s)
-        return list(struct.unpack(f'<{len(raw) // 4}i', raw))
-    return [int(x) for x in (val or ())]
-
-
 def _short_name(full: str | None) -> str:
     if not full:
         return ''
     i = full.rfind('.')
     return full[i + 1 :] if i >= 0 else full
-
-
-def local_fid(ref) -> int:
-    if not isinstance(ref, dict):
-        return 0
-    guid = ref.get('guid')
-    if guid and guid != '0' * 32:
-        return 0
-    return as_int(ref.get('fileID', 0))
-
-
-def ref_to_tr(g: sp.SceneGraph, ref) -> int:
-    """Resolve a local YAML reference (GameObject, Transform, or Component) to its Transform fileID, or 0."""
-    fid = local_fid(ref)
-    if not fid:
-        return 0
-    doc = g.by_id.get(fid)
-    if doc is None:
-        return 0
-    if doc.class_id == 1:
-        return g.tr_of_go.get(fid, 0)
-    if doc.class_id in (4, 224):
-        return fid
-    go_ref = doc.fields.get('m_GameObject')
-    if isinstance(go_ref, dict):
-        return g.tr_of_go.get(as_int(go_ref.get('fileID', 0)), 0)
-    return 0
-
-
-def collect_local_refs(value, out: list[int]):
-    """Collect all local scene object fileIDs from a YAML value (excluding Unity internal header keys)."""
-    if isinstance(value, dict):
-        if 'fileID' in value and len(value) <= 3 and set(value) <= {'fileID', 'guid', 'type'}:
-            fid = local_fid(value)
-            if fid:
-                out.append(fid)
-            return
-        for k, v in value.items():
-            if k in (
-                'm_ObjectHideFlags',
-                'm_CorrespondingSourceObject',
-                'm_PrefabParentObject',
-                'm_PrefabInternal',
-                'm_GameObject',
-                'm_Script',
-                'm_EditorClassIdentifier',
-            ):
-                continue
-            collect_local_refs(v, out)
-    elif isinstance(value, list):
-        for item in value:
-            collect_local_refs(item, out)
 
 
 def _motion_reason(reason: str) -> bool:
@@ -338,7 +255,7 @@ def enemy_named(name: str) -> bool:
     return name.startswith('Enemy ')
 
 
-def enemy_is_root(g: sp.SceneGraph, tr_id: int) -> bool:
+def enemy_is_root(g: SceneGraph, tr_id: int) -> bool:
     tr = g.by_id.get(tr_id)
     if tr is None:
         return False
@@ -347,7 +264,7 @@ def enemy_is_root(g: sp.SceneGraph, tr_id: int) -> bool:
     return go is not None and enemy_named(str(go.fields.get('m_Name', ''))) and g.component(go_id, 54) is not None
 
 
-def enemy_root_of(g: sp.SceneGraph, tr_id: int) -> int:
+def enemy_root_of(g: SceneGraph, tr_id: int) -> int:
     cur = tr_id
     for _ in range(256):
         if not cur:
@@ -358,7 +275,7 @@ def enemy_root_of(g: sp.SceneGraph, tr_id: int) -> int:
     return 0
 
 
-def enemy_type_of(g: sp.SceneGraph, root_tr: int) -> str:
+def enemy_type_of(g: SceneGraph, root_tr: int) -> str:
     go_id = as_int(g.by_id[root_tr].fields['m_GameObject']['fileID'])
     name = str(g.by_id[go_id].fields.get('m_Name', ''))
     rest = name.removeprefix('Enemy ')
@@ -368,81 +285,9 @@ def enemy_type_of(g: sp.SceneGraph, root_tr: int) -> str:
     return rest.replace(' ', '_')
 
 
-# --------------------------------------------------------------------------- Unity Random (Xorshift128)
-
-
-class _UnityRandom:
-    def __init__(self, seed: int):
-        s0 = seed & 0xFFFFFFFF
-        s1 = (s0 * 1812433253 + 1) & 0xFFFFFFFF
-        s2 = (s1 * 1812433253 + 1) & 0xFFFFFFFF
-        s3 = (s2 * 1812433253 + 1) & 0xFFFFFFFF
-        self.s = [s0, s1, s2, s3]
-
-    def next_u32_exact(self) -> int:
-        s0, s1, s2, s3 = self.s
-        t = (s0 ^ ((s0 << 11) & 0xFFFFFFFF)) & 0xFFFFFFFF
-        new_s3 = ((s3 ^ (s3 >> 19)) ^ (t ^ (t >> 8))) & 0xFFFFFFFF
-        self.s = [s1, s2, s3, new_s3]
-        return new_s3
-
-    def value(self) -> float:
-        return (self.next_u32_exact() & 0x7FFFFF) / 8388607.0
-
-    def range_float(self, lo: float, hi: float) -> float:
-        return hi - (hi - lo) * self.value()
-
-    def range_int(self, lo: int, hi: int) -> int:
-        if hi <= lo:
-            return lo
-        return lo + (self.next_u32_exact() % (hi - lo))
-
-
-def _euler_to_quat(ex_deg: float, ey_deg: float, ez_deg: float):
-    """Unity Quaternion.Euler(x, y, z): intrinsic Z-X-Y (q = qY * qX * qZ)."""
-    hx = math.radians(ex_deg) * 0.5
-    hy = math.radians(ey_deg) * 0.5
-    hz = math.radians(ez_deg) * 0.5
-    cx, sx = math.cos(hx), math.sin(hx)
-    cy, sy = math.cos(hy), math.sin(hy)
-    cz, sz = math.cos(hz), math.sin(hz)
-    qw = cy * cx * cz + sy * sx * sz
-    qx = cy * sx * cz + sy * cx * sz
-    qy = sy * cx * cz - cy * sx * sz
-    qz = cy * cx * sz - sy * sx * cz
-    return (qx, qy, qz, qw)
-
-
-def _quat_mul(a, b):
-    ax, ay, az, aw = a
-    bx, by, bz, bw = b
-    return (
-        aw * bx + ax * bw + ay * bz - az * by,
-        aw * by - ax * bz + ay * bw + az * bx,
-        aw * bz + ax * by - ay * bx + az * bw,
-        aw * bw - ax * bx - ay * by - az * bz,
-    )
-
-
-def _quat_to_euler_deg(q):
-    """Approximate Unity Quaternion.eulerAngles (ZXY order) in degrees."""
-    qx, qy, qz, qw = q
-    m = sp.compose_trs((0.0, 0.0, 0.0), (qx, qy, qz, qw), (1.0, 1.0, 1.0))[:3, :3]
-    # R = Ry * Rx * Rz -> m[1,2] = -sin(x)
-    sx = max(-1.0, min(1.0, -float(m[1, 2])))
-    x = math.asin(sx)
-    if abs(sx) < 0.99999:
-        y = math.atan2(float(m[0, 2]), float(m[2, 2]))
-        z = math.atan2(float(m[1, 0]), float(m[1, 1]))
-    else:
-        y = math.atan2(-float(m[2, 0]), float(m[0, 0]))
-        z = 0.0
-    return (math.degrees(x), math.degrees(y), math.degrees(z))
-
-
-def _do_random(g: sp.SceneGraph, comp_doc, type_name: str):
+def _do_random(g: SceneGraph, comp_doc, type_name: str):
     """Offline equivalent of com.sfbgames.general.transform.Random*.DoRandom() seeded with PickSeed."""
-    rng = _UnityRandom(sp.pick_seed(g, comp_doc, type_name))
+    rng = UnityRandom(sp.pick_seed(g, comp_doc, type_name))
     f = comp_doc.fields
     go_id = as_int(f['m_GameObject']['fileID'])
     own_tr = g.tr_of_go.get(go_id, 0)
@@ -458,14 +303,14 @@ def _do_random(g: sp.SceneGraph, comp_doc, type_name: str):
         tr = g.by_id[tr_id]
         lr = tr.fields.get('m_LocalRotation') or {}
         q = (as_float(lr.get('x', 0)), as_float(lr.get('y', 0)), as_float(lr.get('z', 0)), as_float(lr.get('w', 1)))
-        ex, ey, ez = _quat_to_euler_deg(q)
+        ex, ey, ez = quat_to_euler_deg(q)
         if as_bool(f.get('useX')):
             ex = rng.range_float(as_float(f.get('xMin')), as_float(f.get('xMax')))
         if as_bool(f.get('useY')):
             ey = rng.range_float(as_float(f.get('yMin')), as_float(f.get('yMax')))
         if as_bool(f.get('useZ')):
             ez = rng.range_float(as_float(f.get('zMin')), as_float(f.get('zMax')))
-        nq = _euler_to_quat(ex, ey, ez)
+        nq = euler_to_quat(ex, ey, ez)
         tr.fields['m_LocalRotation'] = {
             'x': repr(nq[0]),
             'y': repr(nq[1]),
@@ -480,7 +325,7 @@ def _do_random(g: sp.SceneGraph, comp_doc, type_name: str):
         if not tr_id or tr_id not in g.by_id or not rots:
             return False
         pick = rots[rng.range_int(0, len(rots))]
-        nq = _euler_to_quat(as_float(pick.get('x')), as_float(pick.get('y')), as_float(pick.get('z')))
+        nq = euler_to_quat(as_float(pick.get('x')), as_float(pick.get('y')), as_float(pick.get('z')))
         g.by_id[tr_id].fields['m_LocalRotation'] = {
             'x': repr(nq[0]),
             'y': repr(nq[1]),
@@ -585,7 +430,7 @@ def _do_random(g: sp.SceneGraph, comp_doc, type_name: str):
 
 
 class Analysis:
-    def __init__(self, g: sp.SceneGraph):
+    def __init__(self, g: SceneGraph):
         self.g = g
         self.marks: dict[int, Mark] = {}  # tr_id -> Mark
         self.why: dict[int, str] = {}  # tr_id -> reason string
@@ -676,7 +521,7 @@ class Analysis:
 # --------------------------------------------------------------------------- MeshCombiner.ValidObject
 
 
-def mcs_search_parents(g: sp.SceneGraph, combiner_doc) -> list[int]:
+def mcs_search_parents(g: SceneGraph, combiner_doc) -> list[int]:
     """Return list of search parent GameObject fileIDs for a MeshCombiner."""
     opts = combiner_doc.fields.get('searchOptions') or {}
     parents = []
@@ -690,7 +535,7 @@ def mcs_search_parents(g: sp.SceneGraph, combiner_doc) -> list[int]:
     return parents
 
 
-def mcs_enemy_combiner(g: sp.SceneGraph, combiner_doc, parent_gos: list[int], analysis: Analysis) -> bool:
+def mcs_enemy_combiner(g: SceneGraph, combiner_doc, parent_gos: list[int], analysis: Analysis) -> bool:
     if not analysis.enemies:
         return False
     cgo = as_int(combiner_doc.fields['m_GameObject']['fileID'])
@@ -700,18 +545,7 @@ def mcs_enemy_combiner(g: sp.SceneGraph, combiner_doc, parent_gos: list[int], an
     return bool(parent_gos) and all(analysis.in_enemy(g.tr_of_go.get(p, 0)) for p in parent_gos)
 
 
-def renderer_world_bounds(g: sp.SceneGraph, tr_id: int, rel_mesh, wcache):
-    """Compute world-space AABB (min3, max3) of a MeshRenderer from its mesh's local AABB."""
-    aabb = rel_mesh['m_LocalAABB']
-    c = np.array([aabb['m_Center']['x'], aabb['m_Center']['y'], aabb['m_Center']['z']], dtype=np.float64)
-    e = np.array([aabb['m_Extent']['x'], aabb['m_Extent']['y'], aabb['m_Extent']['z']], dtype=np.float64)
-    mat = g.world_matrix(tr_id, wcache)
-    wc = mat[:3, :3] @ c + mat[:3, 3]
-    we = np.abs(mat[:3, :3]) @ e
-    return wc - we, wc + we
-
-
-def mcs_valid_object(g: sp.SceneGraph, combiner_doc, tr_id: int, mesh_cache, wcache) -> bool:
+def mcs_valid_object(g: SceneGraph, combiner_doc, tr_id: int, mesh_cache, wcache) -> bool:
     """Offline equivalent of MeshCombiner.ValidObject(parent, t, Mesh, checkConditions=true)."""
     tr = g.by_id.get(tr_id)
     if tr is None:
@@ -733,10 +567,10 @@ def mcs_valid_object(g: sp.SceneGraph, combiner_doc, tr_id: int, mesh_cache, wca
     mf = g.component(go_id, 33)
     if mf is None:
         return False
-    mkey = sp.mesh_key(mf.fields.get('m_Mesh'))
+    mkey = mo.mesh_key(mf.fields.get('m_Mesh'))
     if mkey is None:
         return False
-    rel = sp.load_mesh_release(g, mkey, mesh_cache)
+    rel = mo.load_mesh_release(g, mkey, mesh_cache)
     if rel is None:
         return False
     vcount = int(rel['m_VertexData']['m_VertexCount'])
@@ -786,7 +620,7 @@ def mcs_valid_object(g: sp.SceneGraph, combiner_doc, tr_id: int, mesh_cache, wca
         factor = as_float(opts.get('maxBoundsFactor', 1.5))
         cell_size = as_float(combiner_doc.fields.get('cellSize', 32))
         max_len = cell_size * factor
-        bmin, bmax = renderer_world_bounds(g, tr_id, rel, wcache)
+        bmin, bmax = mo.renderer_world_bounds(g, tr_id, rel, wcache)
         size = bmax - bmin
         if size[0] > max_len or size[1] > max_len or size[2] > max_len:
             return False
@@ -810,7 +644,7 @@ def mcs_valid_object(g: sp.SceneGraph, combiner_doc, tr_id: int, mesh_cache, wca
             ],
             dtype=np.float64,
         )
-        bmin, bmax = renderer_world_bounds(g, tr_id, rel, wcache)
+        bmin, bmax = mo.renderer_world_bounds(g, tr_id, rel, wcache)
         mid = (bmin + bmax) * 0.5
         if np.any(mid < smin) or np.any(mid > smax):
             return False
@@ -825,7 +659,7 @@ def mcs_valid_object(g: sp.SceneGraph, combiner_doc, tr_id: int, mesh_cache, wca
 # --------------------------------------------------------------------------- PlayMaker FSM analysis
 
 
-def _get_fsm_dict(g: sp.SceneGraph, mb_doc):
+def _get_fsm_dict(g: SceneGraph, mb_doc):
     fsm = mb_doc.fields.get('fsm')
     if isinstance(fsm, dict) and (fsm.get('states') or (fsm.get('variables') or {})):
         return fsm
@@ -840,7 +674,7 @@ def _get_fsm_dict(g: sp.SceneGraph, mb_doc):
     return fsm
 
 
-def _fsm_values(g: sp.SceneGraph, fsm_go, locals_map: dict[str, list[int]]) -> list[int]:
+def _fsm_values(g: SceneGraph, fsm_go, locals_map: dict[str, list[int]]) -> list[int]:
     if not isinstance(fsm_go, dict):
         return []
     use_var = as_bool(fsm_go.get('useVariable'))
@@ -851,7 +685,7 @@ def _fsm_values(g: sp.SceneGraph, fsm_go, locals_map: dict[str, list[int]]) -> l
     return [tid] if tid else []
 
 
-def _fsm_owner_targets(g: sp.SceneGraph, owner_default, owner_tr: int, locals_map: dict[str, list[int]]) -> list[int]:
+def _fsm_owner_targets(g: SceneGraph, owner_default, owner_tr: int, locals_map: dict[str, list[int]]) -> list[int]:
     if not isinstance(owner_default, dict):
         return []
     if as_int(owner_default.get('ownerOption', 0)) == 0:
@@ -859,7 +693,7 @@ def _fsm_owner_targets(g: sp.SceneGraph, owner_default, owner_tr: int, locals_ma
     return _fsm_values(g, owner_default.get('gameObject'), locals_map)
 
 
-def _collect_fsm_references(g: sp.SceneGraph, fsm: dict, states: list, analysis: Analysis):
+def _collect_fsm_references(g: SceneGraph, fsm: dict, states: list, analysis: Analysis):
     def note_ref(ref):
         tid = ref_to_tr(g, ref)
         if tid:
@@ -944,7 +778,7 @@ def _player_unknown_mark(action: str) -> Mark:
 
 
 def _analyze_fsm(
-    g: sp.SceneGraph,
+    g: SceneGraph,
     owner_doc,
     analysis: Analysis,
     player_rules: bool,
@@ -988,10 +822,10 @@ def _analyze_fsm(
         names = ad.get('actionNames') or []
         if not names:
             continue
-        enabled = _hex_bytes(ad.get('actionEnabled'))
-        starts = _hex_i32_list(ad.get('actionStartIndex'))
-        types = _hex_i32_list(ad.get('paramDataType'))
-        positions = _hex_i32_list(ad.get('paramDataPos'))
+        enabled = hex_bytes(ad.get('actionEnabled'))
+        starts = hex_i32_list(ad.get('actionStartIndex'))
+        types = hex_i32_list(ad.get('paramDataType'))
+        positions = hex_i32_list(ad.get('paramDataPos'))
         param_names = ad.get('paramName') or []
         if not starts or not types or not positions:
             continue
@@ -1165,7 +999,7 @@ def _anchor_all(fields: dict, analysis: Analysis, name: str, *list_names: str):
             analysis.add_ref(item, Mark.ANCHOR, name)
 
 
-def _known(g: sp.SceneGraph, doc, name: str, analysis: Analysis, bake: bool) -> bool:
+def _known(g: SceneGraph, doc, name: str, analysis: Analysis, bake: bool) -> bool:
     f = doc.fields
     go_id = as_int(f['m_GameObject']['fileID'])
     tr_id = g.tr_of_go.get(go_id, 0)
@@ -1319,7 +1153,7 @@ def _known(g: sp.SceneGraph, doc, name: str, analysis: Analysis, bake: bool) -> 
     )
 
 
-def _known_player(g: sp.SceneGraph, doc, name: str, analysis: Analysis) -> bool:
+def _known_player(g: SceneGraph, doc, name: str, analysis: Analysis) -> bool:
     f = doc.fields
     go_id = as_int(f['m_GameObject']['fileID'])
     tr_id = g.tr_of_go.get(go_id, 0)
@@ -1410,7 +1244,7 @@ def _transform_differs_from_point(tr_fields: dict, pt: dict) -> bool:
 # --------------------------------------------------------------------------- Main Analyze + Secondary + Blocker
 
 
-def _secondary(g: sp.SceneGraph, analysis: Analysis, bake: bool, player_rules: bool, max_part_verts: int, mesh_cache):
+def _secondary(g: SceneGraph, analysis: Analysis, bake: bool, player_rules: bool, max_part_verts: int, mesh_cache):
     still = []
     for comp_fid, target_tr in analysis.animations:
         if not bake or player_rules or comp_fid in analysis.state_driven:
@@ -1427,10 +1261,10 @@ def _secondary(g: sp.SceneGraph, analysis: Analysis, bake: bool, player_rules: b
             continue
         small = True
         for mf in mfs:
-            mkey = sp.mesh_key(mf.fields.get('m_Mesh'))
+            mkey = mo.mesh_key(mf.fields.get('m_Mesh'))
             if mkey is None:
                 continue
-            rel = sp.load_mesh_release(g, mkey, mesh_cache)
+            rel = mo.load_mesh_release(g, mkey, mesh_cache)
             if rel is not None and int(rel['m_VertexData']['m_VertexCount']) > max_part_verts:
                 small = False
                 break
@@ -1474,7 +1308,7 @@ def _secondary(g: sp.SceneGraph, analysis: Analysis, bake: bool, player_rules: b
 
 
 def analyze(
-    g: sp.SceneGraph,
+    g: SceneGraph,
     bake: bool = False,
     player_rules: bool = False,
     collect_references: bool = False,
@@ -1590,7 +1424,7 @@ def analyze(
     return analysis
 
 
-def blocker(g: sp.SceneGraph, mr_doc, analysis: Analysis) -> tuple[str | None, int]:
+def blocker(g: SceneGraph, mr_doc, analysis: Analysis) -> tuple[str | None, int]:
     """Offline equivalent of Merge.Blocker(renderer, analysis, out anchor). Returns (reason_or_None, anchor_tr)."""
     go_id = as_int(mr_doc.fields['m_GameObject']['fileID'])
     start_tr = g.tr_of_go.get(go_id, 0)
@@ -1619,7 +1453,7 @@ def blocker(g: sp.SceneGraph, mr_doc, analysis: Analysis) -> tuple[str | None, i
 # --------------------------------------------------------------------------- PlayerUses / FindNames / RandomAnchors
 
 
-def find_names(g: sp.SceneGraph) -> tuple[set[str], list[str]]:
+def find_names(g: SceneGraph) -> tuple[set[str], list[str]]:
     """Offline equivalent of Merge.FindNames(roots). Returns (names_set, find_variables_list)."""
     names: set[str] = set()
     find_vars: list[str] = []
@@ -1662,9 +1496,9 @@ def find_names(g: sp.SceneGraph) -> tuple[set[str], list[str]]:
             if not isinstance(ad, dict):
                 continue
             actions = ad.get('actionNames') or []
-            starts = _hex_i32_list(ad.get('actionStartIndex'))
-            types = _hex_i32_list(ad.get('paramDataType'))
-            positions = _hex_i32_list(ad.get('paramDataPos'))
+            starts = hex_i32_list(ad.get('actionStartIndex'))
+            types = hex_i32_list(ad.get('paramDataType'))
+            positions = hex_i32_list(ad.get('paramDataPos'))
             strings = ad.get('fsmStringParams') or []
             if not actions or not starts or not types or not positions:
                 continue
@@ -1698,7 +1532,7 @@ def find_names(g: sp.SceneGraph) -> tuple[set[str], list[str]]:
     return names, find_vars
 
 
-def player_uses(g: sp.SceneGraph, mesh_cache=None) -> list[str]:
+def player_uses(g: SceneGraph, mesh_cache=None) -> list[str]:
     """Offline equivalent of Merge.PlayerUses(scene)."""
     analysis = analyze(g, bake=False, player_rules=True, collect_references=False, mesh_cache=mesh_cache)
     lines = set()
@@ -1712,7 +1546,7 @@ def player_uses(g: sp.SceneGraph, mesh_cache=None) -> list[str]:
     return sorted(lines)
 
 
-def random_anchors(g: sp.SceneGraph, analysis: Analysis):
+def random_anchors(g: SceneGraph, analysis: Analysis):
     """Offline equivalent of Merge.RandomAnchors(roots, analysis) for CrowMara."""
     for d in g.sc.docs:
         if d.class_id != 114:

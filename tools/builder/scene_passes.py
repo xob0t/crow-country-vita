@@ -17,13 +17,14 @@ passes (tools/downgrade/unity/*.cs) in Unity callbackOrder:
 import hashlib
 import math
 import re
-import struct
 from pathlib import Path
 
 import numpy as np
 from common import build_switches, log
 
-from vitakit.builder import convert, scripts, shader_object, textures, unityyaml
+from vitakit.builder import convert, scripts, unityyaml
+from vitakit.builder import mesh_ops as mo
+from vitakit.builder import scene_edit as se
 
 SKIPPED_SCENES = {'Logos', 'Title', 'CrowMara'}
 MARA_KEY = 'CharacterCameraPrefab'
@@ -261,432 +262,6 @@ def extra_scenes(project: Path):
 # --------------------------------------------------------------------------- scene helpers
 
 
-class SceneGraph:
-    """Cached lookups over a scene.Scene for offline passes."""
-
-    def __init__(self, sc, info, script_lib):
-        self.sc = sc
-        self.info = info
-        self.scripts = script_lib
-        self.name = Path(info.path).stem
-        self._pending_drop = set()
-        self.rebuild()
-
-    def rebuild(self):
-        self.sc.rebuild_index()
-        self.by_id = self.sc.by_id
-        self.tr_of_go = {}
-        self.go_of_comp = {}
-        self.comps_of_go = {}
-        self.parent_of_tr = {}
-        self.children_of_tr = {}
-        for d in self.sc.docs:
-            if d.class_id == 1:
-                cids = [int(next(iter(c.values()))['fileID']) for c in (d.fields.get('m_Component') or [])]
-                self.comps_of_go[d.file_id] = cids
-                for cid in cids:
-                    self.go_of_comp[cid] = d.file_id
-            elif d.class_id in (4, 224):
-                go_id = int(d.fields['m_GameObject']['fileID'])
-                self.tr_of_go[go_id] = d.file_id
-                self.parent_of_tr[d.file_id] = int((d.fields.get('m_Father') or {}).get('fileID', 0))
-                self.children_of_tr[d.file_id] = [int(c['fileID']) for c in (d.fields.get('m_Children') or [])]
-
-    def script_name(self, doc):
-        if doc.class_id != 114:
-            return None
-        resolved = self.scripts.resolve(doc.fields.get('m_Script') or {}, doc.fields)
-        return resolved[2] if resolved else None
-
-    def component(self, go_id, class_id):
-        for cid in self.comps_of_go.get(go_id, ()):
-            d = self.by_id.get(cid)
-            if d is not None and d.class_id == class_id:
-                return d
-        return None
-
-    def active_in_hierarchy(self, go_id):
-        cur_go = go_id
-        for _ in range(256):
-            go = self.by_id.get(cur_go)
-            if go is None or str(go.fields.get('m_IsActive', '1')) == '0':
-                return False
-            tr_id = self.tr_of_go.get(cur_go, 0)
-            father_tr = self.parent_of_tr.get(tr_id, 0)
-            if not father_tr:
-                return True
-            father = self.by_id.get(father_tr)
-            if father is None:
-                return True
-            cur_go = int(father.fields['m_GameObject']['fileID'])
-        return True
-
-    def root_transforms(self):
-        return [d.file_id for d in self.sc.docs if d.class_id in (4, 224) and self.parent_of_tr.get(d.file_id, 0) == 0]
-
-    def subtree_transforms(self, root_tr):
-        out = []
-        stack = [root_tr]
-        while stack:
-            tid = stack.pop()
-            if tid not in self.by_id:
-                continue
-            out.append(tid)
-            stack.extend(reversed(self.children_of_tr.get(tid, ())))
-        return out
-
-    def inside(self, tr_id, root_tr):
-        cur = tr_id
-        for _ in range(256):
-            if cur == root_tr:
-                return True
-            cur = self.parent_of_tr.get(cur, 0)
-            if not cur:
-                return False
-        return False
-
-    def destroy_go(self, go_id, rebuild=True):
-        tr_id = self.tr_of_go.get(go_id)
-        if tr_id is None or tr_id not in self.by_id:
-            return 0
-        parent_tr = self.parent_of_tr.get(tr_id, 0)
-        if parent_tr and parent_tr in self.by_id:
-            ch = self.by_id[parent_tr].fields.get('m_Children') or []
-            self.by_id[parent_tr].fields['m_Children'] = [c for c in ch if int(c['fileID']) != tr_id]
-            if parent_tr in self.children_of_tr:
-                self.children_of_tr[parent_tr] = [c for c in self.children_of_tr[parent_tr] if c != tr_id]
-        trs = self.subtree_transforms(tr_id)
-        drop = set()
-        for tid in trs:
-            t = self.by_id.get(tid)
-            if t is None:
-                continue
-            gid = int(t.fields['m_GameObject']['fileID'])
-            drop.add(gid)
-            drop.add(tid)
-            drop.update(self.comps_of_go.get(gid, ()))
-            self.tr_of_go.pop(gid, None)
-            self.parent_of_tr.pop(tid, None)
-            self.children_of_tr.pop(tid, None)
-            for cid in self.comps_of_go.pop(gid, ()):
-                self.go_of_comp.pop(cid, None)
-        for fid in drop:
-            self.by_id.pop(fid, None)
-        self._pending_drop.update(drop)
-        if rebuild:
-            self.flush_drops()
-        return len(trs)
-
-    def flush_drops(self):
-        if not self._pending_drop:
-            return
-        self.sc.remove_ids(self._pending_drop)
-        self._pending_drop.clear()
-        self.rebuild()
-
-    def destroy_component(self, comp_id, rebuild=False):
-        go_id = self.go_of_comp.pop(comp_id, None)
-        if go_id and go_id in self.by_id:
-            go = self.by_id[go_id]
-            go.fields['m_Component'] = [
-                c for c in (go.fields.get('m_Component') or []) if int(next(iter(c.values()))['fileID']) != comp_id
-            ]
-            if go_id in self.comps_of_go:
-                self.comps_of_go[go_id] = [c for c in self.comps_of_go[go_id] if c != comp_id]
-        self.by_id.pop(comp_id, None)
-        self._pending_drop.add(comp_id)
-        if rebuild:
-            self.flush_drops()
-
-    def world_matrix(self, tr_id, cache):
-        if tr_id in cache:
-            return cache[tr_id]
-        d = self.by_id[tr_id]
-        f = d.fields
-        lp = f.get('m_LocalPosition') or {}
-        lr = f.get('m_LocalRotation') or {}
-        ls = f.get('m_LocalScale') or {}
-        local = compose_trs(
-            (float(lp.get('x', 0)), float(lp.get('y', 0)), float(lp.get('z', 0))),
-            (float(lr.get('x', 0)), float(lr.get('y', 0)), float(lr.get('z', 0)), float(lr.get('w', 1))),
-            (float(ls.get('x', 1)), float(ls.get('y', 1)), float(ls.get('z', 1))),
-        )
-        parent = self.parent_of_tr.get(tr_id, 0)
-        mat = self.world_matrix(parent, cache) @ local if parent and parent in self.by_id else local
-        cache[tr_id] = mat
-        return mat
-
-    def script_ref(self, class_name: str, namespace: str = 'CrowCompat', assembly: str = 'CrowCompat.dll'):
-        key = (assembly, namespace, class_name)
-        if not hasattr(self, '_script_refs'):
-            self._script_refs = {}
-        if key not in self._script_refs:
-            guid = next(
-                (g for g, dll in self.scripts.assemblies.items() if dll.name == assembly),
-                None,
-            )
-            if guid is None:
-                raise KeyError(f'Assembly {assembly} not found in project')
-            fid = scripts.file_id(namespace, class_name)
-            self._script_refs[key] = {'fileID': str(fid), 'guid': guid, 'type': 3}
-        return dict(self._script_refs[key])
-
-    def tag_of(self, go_id: int) -> str:
-        d = self.by_id.get(go_id)
-        return str(d.fields.get('m_TagString', 'Untagged')) if d is not None else 'Untagged'
-
-    def layer_of(self, go_id: int) -> int:
-        d = self.by_id.get(go_id)
-        return int(d.fields.get('m_Layer', 0)) if d is not None else 0
-
-    def sibling_index(self, tr_id: int) -> int:
-        parent = self.parent_of_tr.get(tr_id, 0)
-        sibs = self.children_of_tr.get(parent, ()) if parent else self.root_transforms()
-        try:
-            return sibs.index(tr_id)
-        except ValueError:
-            return 0
-
-    def hierarchy_path(self, tr_id: int, depth: int = 4) -> str:
-        parts = []
-        cur = tr_id
-        for _ in range(depth):
-            if not cur or cur not in self.by_id:
-                break
-            go_id = int(self.by_id[cur].fields['m_GameObject']['fileID'])
-            parts.append(str(self.by_id[go_id].fields.get('m_Name', '')))
-            cur = self.parent_of_tr.get(cur, 0)
-        return '/'.join(reversed(parts))
-
-    def add_component(self, go_id: int, class_id: int, class_name: str, fields: dict):
-        fields = dict(fields)
-        fields.setdefault('m_ObjectHideFlags', '0')
-        fields['m_GameObject'] = {'fileID': str(go_id)}
-        doc = self.sc.add_doc(class_id, class_name, fields)
-        self.by_id[doc.file_id] = doc
-        go = self.by_id[go_id]
-        go.fields.setdefault('m_Component', []).append({'component': {'fileID': str(doc.file_id)}})
-        self.comps_of_go.setdefault(go_id, []).append(doc.file_id)
-        self.go_of_comp[doc.file_id] = go_id
-        return doc
-
-    def add_monobehaviour(self, go_id: int, script_ref: dict, extra_fields: dict, enabled: bool = True):
-        fields = {
-            'm_ObjectHideFlags': '0',
-            'm_PrefabParentObject': {'fileID': '0'},
-            'm_PrefabInternal': {'fileID': '0'},
-            'm_GameObject': {'fileID': str(go_id)},
-            'm_Enabled': '1' if enabled else '0',
-            'm_EditorHideFlags': '0',
-            'm_Script': dict(script_ref),
-            'm_Name': '',
-            'm_EditorClassIdentifier': '',
-        }
-        fields.update(extra_fields)
-        return self.add_component(go_id, 114, 'MonoBehaviour', fields)
-
-    def add_game_object(
-        self,
-        name: str,
-        parent_tr: int = 0,
-        layer: int = 0,
-        tag: str = 'Untagged',
-        active: bool = True,
-        sibling_index: int | None = None,
-        local_pos=(0.0, 0.0, 0.0),
-        local_rot=(0.0, 0.0, 0.0, 1.0),
-        local_scale=(1.0, 1.0, 1.0),
-    ):
-        go_fid = self.sc.alloc_id()
-        tr_fid = self.sc.alloc_id()
-        go_doc = self.sc.add_doc(
-            1,
-            'GameObject',
-            {
-                'm_ObjectHideFlags': '0',
-                'm_PrefabParentObject': {'fileID': '0'},
-                'm_PrefabInternal': {'fileID': '0'},
-                'serializedVersion': '5',
-                'm_Component': [{'component': {'fileID': str(tr_fid)}}],
-                'm_Layer': str(int(layer)),
-                'm_Name': name,
-                'm_TagString': tag,
-                'm_Icon': {'fileID': '0'},
-                'm_NavMeshLayer': '0',
-                'm_StaticEditorFlags': '0',
-                'm_IsActive': '1' if active else '0',
-            },
-            file_id=go_fid,
-        )
-        tr_doc = self.sc.add_doc(
-            4,
-            'Transform',
-            {
-                'm_ObjectHideFlags': '0',
-                'm_PrefabParentObject': {'fileID': '0'},
-                'm_PrefabInternal': {'fileID': '0'},
-                'm_GameObject': {'fileID': str(go_fid)},
-                'm_LocalRotation': {
-                    'x': repr(float(local_rot[0])),
-                    'y': repr(float(local_rot[1])),
-                    'z': repr(float(local_rot[2])),
-                    'w': repr(float(local_rot[3])),
-                },
-                'm_LocalPosition': {
-                    'x': repr(float(local_pos[0])),
-                    'y': repr(float(local_pos[1])),
-                    'z': repr(float(local_pos[2])),
-                },
-                'm_LocalScale': {
-                    'x': repr(float(local_scale[0])),
-                    'y': repr(float(local_scale[1])),
-                    'z': repr(float(local_scale[2])),
-                },
-                'm_Children': [],
-                'm_Father': {'fileID': str(parent_tr)},
-                'm_RootOrder': '0',
-                'm_LocalEulerAnglesHint': {'x': '0', 'y': '0', 'z': '0'},
-            },
-            file_id=tr_fid,
-        )
-        self.by_id[go_fid] = go_doc
-        self.by_id[tr_fid] = tr_doc
-        self.tr_of_go[go_fid] = tr_fid
-        self.comps_of_go[go_fid] = [tr_fid]
-        self.go_of_comp[tr_fid] = go_fid
-        self.parent_of_tr[tr_fid] = parent_tr
-        self.children_of_tr[tr_fid] = []
-        if parent_tr and parent_tr in self.by_id:
-            ch = self.by_id[parent_tr].fields.setdefault('m_Children', [])
-            c_list = self.children_of_tr.setdefault(parent_tr, [])
-            if sibling_index is None or sibling_index >= len(ch):
-                ch.append({'fileID': str(tr_fid)})
-                c_list.append(tr_fid)
-            else:
-                idx = max(0, int(sibling_index))
-                ch.insert(idx, {'fileID': str(tr_fid)})
-                c_list.insert(idx, tr_fid)
-        return go_doc, tr_doc
-
-    def set_parent(self, tr_id: int, new_parent_tr: int, world_position_stays: bool = True, sibling_index=None):
-        """Reparent `tr_id` under `new_parent_tr` (0 = scene root). Returns True if world pose matches (no skew)."""
-        tr = self.by_id[tr_id]
-        old_parent = self.parent_of_tr.get(tr_id, 0)
-        world_before = self.world_matrix(tr_id, {}) if world_position_stays else None
-        if old_parent and old_parent in self.by_id:
-            ch = self.by_id[old_parent].fields.get('m_Children') or []
-            self.by_id[old_parent].fields['m_Children'] = [c for c in ch if int(c['fileID']) != tr_id]
-            if old_parent in self.children_of_tr:
-                self.children_of_tr[old_parent] = [c for c in self.children_of_tr[old_parent] if c != tr_id]
-        self.parent_of_tr[tr_id] = new_parent_tr
-        tr.fields['m_Father'] = {'fileID': str(new_parent_tr)}
-        if new_parent_tr and new_parent_tr in self.by_id:
-            ch = self.by_id[new_parent_tr].fields.setdefault('m_Children', [])
-            c_list = self.children_of_tr.setdefault(new_parent_tr, [])
-            if sibling_index is None or sibling_index >= len(ch):
-                ch.append({'fileID': str(tr_id)})
-                c_list.append(tr_id)
-            else:
-                idx = max(0, int(sibling_index))
-                ch.insert(idx, {'fileID': str(tr_id)})
-                c_list.insert(idx, tr_id)
-        if not world_position_stays:
-            return True
-        parent_world = self.world_matrix(new_parent_tr, {}) if new_parent_tr else np.eye(4, dtype=np.float64)
-        local_mat = np.linalg.inv(parent_world) @ world_before
-        pos, rot, scl = decompose_trs(local_mat)
-        tr.fields['m_LocalPosition'] = {'x': repr(float(pos[0])), 'y': repr(float(pos[1])), 'z': repr(float(pos[2]))}
-        tr.fields['m_LocalRotation'] = {
-            'x': repr(float(rot[0])),
-            'y': repr(float(rot[1])),
-            'z': repr(float(rot[2])),
-            'w': repr(float(rot[3])),
-        }
-        tr.fields['m_LocalScale'] = {'x': repr(float(scl[0])), 'y': repr(float(scl[1])), 'z': repr(float(scl[2]))}
-        world_after = parent_world @ compose_trs(pos, rot, scl)
-        return _matrices_same(world_after, world_before)
-
-
-def compose_trs(pos, rot, scl):
-    tx, ty, tz = pos
-    qx, qy, qz, qw = rot
-    sx, sy, sz = scl
-    xx, yy, zz = qx * qx, qy * qy, qz * qz
-    xy, xz, yz = qx * qy, qx * qz, qy * qz
-    wx, wy, wz = qw * qx, qw * qy, qw * qz
-    return np.array(
-        [
-            [(1 - 2 * (yy + zz)) * sx, 2 * (xy - wz) * sy, 2 * (xz + wy) * sz, tx],
-            [2 * (xy + wz) * sx, (1 - 2 * (xx + zz)) * sy, 2 * (yz - wx) * sz, ty],
-            [2 * (xz - wy) * sx, 2 * (yz + wx) * sy, (1 - 2 * (xx + yy)) * sz, tz],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        dtype=np.float64,
-    )
-
-
-def _rot_mat_to_quat(r):
-    trace = r[0, 0] + r[1, 1] + r[2, 2]
-    if trace > 0.0:
-        s = math.sqrt(trace + 1.0) * 2.0
-        qw = 0.25 * s
-        qx = (r[2, 1] - r[1, 2]) / s
-        qy = (r[0, 2] - r[2, 0]) / s
-        qz = (r[1, 0] - r[0, 1]) / s
-    elif r[0, 0] > r[1, 1] and r[0, 0] > r[2, 2]:
-        s = math.sqrt(1.0 + r[0, 0] - r[1, 1] - r[2, 2]) * 2.0
-        qw = (r[2, 1] - r[1, 2]) / s
-        qx = 0.25 * s
-        qy = (r[0, 1] + r[1, 0]) / s
-        qz = (r[0, 2] + r[2, 0]) / s
-    elif r[1, 1] > r[2, 2]:
-        s = math.sqrt(1.0 + r[1, 1] - r[0, 0] - r[2, 2]) * 2.0
-        qw = (r[0, 2] - r[2, 0]) / s
-        qx = (r[0, 1] + r[1, 0]) / s
-        qy = 0.25 * s
-        qz = (r[1, 2] + r[2, 1]) / s
-    else:
-        s = math.sqrt(1.0 + r[2, 2] - r[0, 0] - r[1, 1]) * 2.0
-        qw = (r[1, 0] - r[0, 1]) / s
-        qx = (r[0, 2] + r[2, 0]) / s
-        qy = (r[1, 2] + r[2, 1]) / s
-        qz = 0.25 * s
-    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
-    if n > 0.0:
-        qx, qy, qz, qw = qx / n, qy / n, qz / n, qw / n
-    return (qx, qy, qz, qw)
-
-
-def decompose_trs(mat):
-    pos = (float(mat[0, 3]), float(mat[1, 3]), float(mat[2, 3]))
-    m = mat[:3, :3]
-    c0, c1, c2 = m[:, 0], m[:, 1], m[:, 2]
-    sx = float(np.linalg.norm(c0))
-    sy = float(np.linalg.norm(c1))
-    sz = float(np.linalg.norm(c2))
-    if float(np.linalg.det(m)) < 0.0:
-        sx = -sx
-    r = np.eye(3, dtype=np.float64)
-    if abs(sx) > 1e-12:
-        r[:, 0] = c0 / sx
-    if abs(sy) > 1e-12:
-        r[:, 1] = c1 / sy
-    if abs(sz) > 1e-12:
-        r[:, 2] = c2 / sz
-    # Ensure orthonormal basis for quaternion extraction when scale has a zero axis
-    if abs(sx) <= 1e-12 or abs(sy) <= 1e-12 or abs(sz) <= 1e-12:
-        u, _, vt = np.linalg.svd(r)
-        r = u @ vt
-        if np.linalg.det(r) < 0.0:
-            u[:, -1] *= -1.0
-            r = u @ vt
-    return pos, _rot_mat_to_quat(r), (sx, sy, sz)
-
-
-def _matrices_same(a, b) -> bool:
-    return bool(np.all(np.abs(a - b) <= 1e-4 * np.maximum(1.0, np.abs(b))))
-
-
 def _walk_yaml_refs_and_strings(value, refs, names, last_part, db, walked_assets):
     """Offline equivalent of BuildUtil.Walk on a MonoBehaviour's YAML fields (following FsmTemplates)."""
     if isinstance(value, dict):
@@ -722,18 +297,7 @@ def _walk_yaml_refs_and_strings(value, refs, names, last_part, db, walked_assets
             names.add(value.rsplit('/', 1)[1])
 
 
-def _unity_random_range(seed: int, count: int) -> int:
-    """UnityEngine.Random.InitState(seed) + Random.Range(0, count) (Xorshift128)."""
-    s0 = seed & 0xFFFFFFFF
-    s1 = (s0 * 1812433253 + 1) & 0xFFFFFFFF
-    s2 = (s1 * 1812433253 + 1) & 0xFFFFFFFF
-    s3 = (s2 * 1812433253 + 1) & 0xFFFFFFFF
-    t = (s0 ^ ((s0 << 11) & 0xFFFFFFFF)) & 0xFFFFFFFF
-    s3 = ((s3 ^ (s3 >> 19)) ^ (t ^ (t >> 8))) & 0xFFFFFFFF
-    return s3 % count
-
-
-def pick_seed(g: SceneGraph, comp_doc, type_name: str) -> int:
+def pick_seed(g: se.SceneGraph, comp_doc, type_name: str) -> int:
     """Exact offline equivalent of CrowCompat.Merge.PickSeed(Component)."""
     go_id = int(comp_doc.fields['m_GameObject']['fileID'])
     tr_id = g.tr_of_go[go_id]
@@ -768,7 +332,7 @@ def pick_seed(g: SceneGraph, comp_doc, type_name: str) -> int:
 # --------------------------------------------------------------------------- Pass -20: VariantBake
 
 
-def variant_bake(g: SceneGraph):
+def variant_bake(g: se.SceneGraph):
     """Offline CrowVariantBake (tools/downgrade/unity/VariantBake.cs)."""
     enemies = []
     for d in g.sc.docs:
@@ -869,7 +433,7 @@ def variant_bake(g: SceneGraph):
                 if not options:
                     continue
                 scripts_n += 1
-                picked = options[_unity_random_range(seeds[cid], len(options))]
+                picked = options[se.UnityRandom(seeds[cid]).range_int(0, len(options))]
                 g.by_id[picked].fields['m_IsActive'] = '1'
                 picked_tr = g.tr_of_go.get(picked)
                 left = [picked]
@@ -925,7 +489,7 @@ def _mat_color(mat_fields, prop_name):
     return None
 
 
-def stacked_layers(g: SceneGraph):
+def stacked_layers(g: se.SceneGraph):
     """Offline CrowStackedLayers (tools/downgrade/unity/StackedLayers.cs)."""
     if g.name in SKIPPED_SCENES:
         return
@@ -1055,121 +619,7 @@ def stacked_layers(g: SceneGraph):
 # --------------------------------------------------------------------------- Pass -10: ProBuilderMeshes
 
 
-def _make_mesh_release(name, positions, normals, uvs, submeshes, colors=None, readable=False):
-    """Build a Unity 2018.2 release Mesh (class 43) dict from numpy arrays."""
-    vcount = len(positions)
-    index_format = 1 if vcount > 65535 else 0
-    idx_dtype = '<u4' if index_format else '<u2'
-    idx_bytes = bytearray()
-    sub_dicts = []
-    for tris in submeshes:
-        arr = np.asarray(tris, dtype=idx_dtype)
-        first_byte = len(idx_bytes)
-        idx_bytes.extend(arr.tobytes())
-        if len(tris):
-            pts = positions[np.asarray(tris, dtype=np.int64)]
-            lo, hi = pts.min(axis=0), pts.max(axis=0)
-            center = ((lo + hi) * 0.5).astype(np.float32)
-            extent = ((hi - lo) * 0.5).astype(np.float32)
-            first_v = int(arr.min())
-            vert_span = int(arr.max()) - first_v + 1
-        else:
-            center = extent = np.zeros(3, dtype=np.float32)
-            first_v = vert_span = 0
-        sub_dicts.append(
-            {
-                'firstByte': first_byte,
-                'indexCount': len(tris),
-                'topology': 0,
-                'baseVertex': 0,
-                'firstVertex': first_v,
-                'vertexCount': vert_span,
-                'localAABB': {
-                    'm_Center': {'x': float(center[0]), 'y': float(center[1]), 'z': float(center[2])},
-                    'm_Extent': {'x': float(extent[0]), 'y': float(extent[1]), 'z': float(extent[2])},
-                },
-            }
-        )
-    if vcount:
-        lo, hi = positions.min(axis=0), positions.max(axis=0)
-        center = ((lo + hi) * 0.5).astype(np.float32)
-        extent = ((hi - lo) * 0.5).astype(np.float32)
-    else:
-        center = extent = np.zeros(3, dtype=np.float32)
-    # Interleaved stream 0: pos(12) + normal(12) + [color(4)] + [uv0(8)]
-    channels = [{'stream': 0, 'offset': 0, 'format': 0, 'dimension': 0} for _ in range(14)]
-    offset = 0
-    channels[0] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 3}
-    offset += 12
-    channels[1] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 3}
-    offset += 12
-    has_colors = colors is not None and len(colors) == vcount
-    if has_colors:
-        channels[3] = {'stream': 0, 'offset': offset, 'format': 2, 'dimension': 4}
-        offset += 4
-    has_uvs = uvs is not None and len(uvs) == vcount
-    if has_uvs:
-        channels[4] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 2}
-        offset += 8
-    buf = np.zeros((vcount, offset), dtype=np.uint8)
-    if vcount:
-        buf[:, 0:12] = np.ascontiguousarray(positions, dtype='<f4').view(np.uint8).reshape(vcount, 12)
-        buf[:, 12:24] = np.ascontiguousarray(normals, dtype='<f4').view(np.uint8).reshape(vcount, 12)
-        o = 24
-        if has_colors:
-            buf[:, o : o + 4] = np.ascontiguousarray(colors, dtype=np.uint8).reshape(vcount, 4)
-            o += 4
-        if has_uvs:
-            buf[:, o : o + 8] = np.ascontiguousarray(uvs, dtype='<f4').view(np.uint8).reshape(vcount, 8)
-    zero_packed = {'m_NumItems': 0, 'm_Range': 0.0, 'm_Start': 0.0, 'm_Data': [], 'm_BitSize': 0}
-    zero_int = {'m_NumItems': 0, 'm_Data': [], 'm_BitSize': 0}
-    return {
-        'm_Name': name,
-        'm_SubMeshes': sub_dicts,
-        'm_Shapes': {'vertices': [], 'shapes': [], 'channels': [], 'fullWeights': []},
-        'm_BindPose': [],
-        'm_BoneNameHashes': [],
-        'm_RootBoneNameHash': 0,
-        'm_MeshCompression': 0,
-        'm_IsReadable': bool(readable),
-        'm_KeepVertices': False,
-        'm_KeepIndices': False,
-        'm_IndexFormat': index_format,
-        'm_IndexBuffer': list(idx_bytes),
-        'm_VertexData': {'m_VertexCount': vcount, 'm_Channels': channels, 'm_DataSize': buf.tobytes()},
-        'm_CompressedMesh': {
-            'm_Vertices': dict(zero_packed),
-            'm_UV': dict(zero_packed),
-            'm_Normals': dict(zero_packed),
-            'm_Tangents': dict(zero_packed),
-            'm_Weights': dict(zero_int),
-            'm_NormalSigns': dict(zero_int),
-            'm_TangentSigns': dict(zero_int),
-            'm_FloatColors': dict(zero_packed),
-            'm_BoneIndices': dict(zero_int),
-            'm_Triangles': dict(zero_int),
-            'm_UVInfo': 0,
-        },
-        'm_LocalAABB': {
-            'm_Center': {'x': float(center[0]), 'y': float(center[1]), 'z': float(center[2])},
-            'm_Extent': {'x': float(extent[0]), 'y': float(extent[1]), 'z': float(extent[2])},
-        },
-        'm_MeshUsageFlags': 0,
-        'm_BakedConvexCollisionMesh': b'',
-        'm_BakedTriangleCollisionMesh': b'',
-        'm_MeshMetrics[0]': 1.0,
-        'm_MeshMetrics[1]': 1.0,
-    }
-
-
-def _hex_u32_list(val):
-    if isinstance(val, str):
-        raw = bytes.fromhex(val.strip())
-        return list(struct.unpack(f'<{len(raw) // 4}I', raw))
-    return [int(x) for x in (val or ())]
-
-
-def probuilder_meshes(g: SceneGraph, mode: str):
+def probuilder_meshes(g: se.SceneGraph, mode: str):
     """Offline CrowProBuilderMeshes (tools/downgrade/unity/ProBuilderMeshes.cs)."""
     if mode == 'off':
         return
@@ -1199,7 +649,7 @@ def probuilder_meshes(g: SceneGraph, mode: str):
         normals = np.zeros((vcount, 3), dtype=np.float32)
         submesh_map = {}
         for face in faces:
-            idxs = _hex_u32_list(face.get('m_Indexes', ''))
+            idxs = se.hex_u32_list(face.get('m_Indexes', ''))
             sub = int(face.get('m_SubmeshIndex', 0))
             submesh_map.setdefault(sub, []).extend(idxs)
             for i in range(0, len(idxs) - 2, 3):
@@ -1212,7 +662,7 @@ def probuilder_meshes(g: SceneGraph, mode: str):
                 normals[c] += n
         # Smooth shared vertices in matching smoothing groups
         for grp in pb.fields.get('m_SharedVertices') or []:
-            verts = [v for v in _hex_u32_list(grp.get('m_Vertices', '')) if v < vcount]
+            verts = [v for v in se.hex_u32_list(grp.get('m_Vertices', '')) if v < vcount]
             if len(verts) > 1:
                 avg = normals[verts].sum(axis=0)
                 normals[verts] = avg
@@ -1261,7 +711,9 @@ def probuilder_meshes(g: SceneGraph, mode: str):
             reused += 1
         else:
             go_name = g.by_id[go_id].fields.get('m_Name', '')
-            mesh_data = _make_mesh_release(go_name, positions, normals, uvs, submeshes, colors, readable=True)
+            mesh_data = mo.make_mesh_release(
+                go_name, positions, submeshes, normals=normals, colors=colors, uv0=uvs, readable=True
+            )
             mesh_fid = g.sc.add_synthetic(43, mesh_data)
             shared[key] = mesh_fid
             built += 1
@@ -1294,7 +746,7 @@ def probuilder_meshes(g: SceneGraph, mode: str):
 # --------------------------------------------------------------------------- Pass 11: GarbageCollectMeshes
 
 
-def garbage_collect_meshes(g: SceneGraph):
+def garbage_collect_meshes(g: se.SceneGraph):
     """Offline CrowGarbageCollectMeshes: clear shared asset mesh references so scene unload won't destroy them."""
     cleared = kept = 0
     for d in g.sc.docs:
@@ -1314,7 +766,7 @@ def garbage_collect_meshes(g: SceneGraph):
 # --------------------------------------------------------------------------- Pass 20: StripScenes
 
 
-def strip_scenes(g: SceneGraph):
+def strip_scenes(g: se.SceneGraph):
     """Offline CrowStripScenes (tools/downgrade/unity/StripScenes.cs)."""
     if g.name in SKIPPED_SCENES:
         return
@@ -1363,7 +815,7 @@ def strip_scenes(g: SceneGraph):
 # --------------------------------------------------------------------------- Pass 30: MeshCombineStrip
 
 
-def mesh_combine_strip(g: SceneGraph):
+def mesh_combine_strip(g: se.SceneGraph):
     """Offline CrowMeshCombineStrip (tools/downgrade/unity/MeshCombineBake.cs)."""
     combiners = [d for d in g.sc.docs if d.class_id == 114 and g.script_name(d) == 'MeshCombiner']
     if not combiners:
@@ -1461,575 +913,6 @@ def mesh_combine_strip(g: SceneGraph):
     log(f'BUILDER_MCS {g.name} strip combiners={len(done)} stripped={stripped} entries={entries}')
 
 
-# --------------------------------------------------------------------------- Mesh & Material helpers (Passes 10, 45)
-
-_CHANNEL_FMT_SIZE = {0: 4, 1: 2, 2: 1, 3: 1, 4: 2, 5: 2, 6: 1, 7: 1, 8: 2, 9: 2, 10: 4, 11: 4}
-_QUEUE_BASE = {'Background': 1000, 'Geometry': 2000, 'AlphaTest': 2450, 'Transparent': 3000, 'Overlay': 4000}
-
-
-class _IdentityPptrCtx:
-    def pptr(self, ref, _node):
-        return dict(ref)
-
-
-def mesh_key(ref):
-    if not isinstance(ref, dict):
-        return None
-    fid = int(ref.get('fileID', 0))
-    if not fid:
-        return None
-    guid = ref.get('guid')
-    return (guid if guid and guid != '0' * 32 else None, fid)
-
-
-def load_mesh_release(g: SceneGraph, key, cache):
-    """Return a release-format Mesh dict (class 43) for a scene-local or project asset mesh."""
-    if key in cache:
-        return cache[key]
-    guid, fid = key
-    if guid is None:
-        syn = g.sc.synthetic.get(fid)
-        rel = syn.data if syn is not None and syn.class_id == 43 else None
-    else:
-        asset = g.info.db.by_guid.get(guid)
-        if asset is None or not asset.is_yaml or asset.classes.get(fid) != 43:
-            rel = None
-        else:
-            doc = asset.docs.get(fid)
-            if doc is None:
-                rel = None
-            else:
-                rel, _ = convert.convert(43, doc.fields, _IdentityPptrCtx())
-                keep = bool(int(rel.get('m_MeshUsageFlags', 0)) & 0x20)
-                rel['m_KeepVertices'] = keep
-                rel['m_KeepIndices'] = keep
-    cache[key] = rel
-    return rel
-
-
-def _mesh_streams(vd):
-    """Split m_VertexData into per-stream (vcount, stride) uint8 arrays and position channel info."""
-    vcount = int(vd['m_VertexCount'])
-    channels = vd['m_Channels']
-    raw = bytes(vd['m_DataSize'])
-    strides = {}
-    pos_ch = None
-    for idx, ch in enumerate(channels):
-        dim = int(ch['dimension']) & 0xF
-        if dim == 0:
-            continue
-        stream = int(ch['stream'])
-        off = int(ch['offset'])
-        fmt = int(ch['format'])
-        size = dim * _CHANNEL_FMT_SIZE.get(fmt, 4)
-        strides[stream] = max(strides.get(stream, 0), off + size)
-        if idx == 0:
-            pos_ch = (stream, off, fmt, dim)
-    if not strides or pos_ch is None:
-        return [], None
-    streams = []
-    pos = 0
-    for s in sorted(strides):
-        stride = strides[s]
-        if len(strides) == 1 and vcount and len(raw) == vcount * stride:
-            chunk = raw
-        else:
-            if pos % 16:
-                pos += 16 - (pos % 16)
-            chunk = raw[pos : pos + vcount * stride]
-            pos += vcount * stride
-        arr = (
-            np.frombuffer(chunk, dtype=np.uint8).reshape(vcount, stride).copy()
-            if vcount
-            else np.zeros((0, stride), dtype=np.uint8)
-        )
-        streams.append((s, stride, arr))
-    return streams, pos_ch
-
-
-def _pack_streams(streams):
-    out = bytearray()
-    for i, (_s, _stride, arr) in enumerate(streams):
-        if i and len(out) % 16:
-            out.extend(b'\x00' * (16 - (len(out) % 16)))
-        out.extend(np.ascontiguousarray(arr, dtype=np.uint8).tobytes())
-    return bytes(out)
-
-
-def _mesh_positions(streams, pos_ch):
-    stream_id, off, fmt, dim = pos_ch
-    arr = next(a for s, _st, a in streams if s == stream_id)
-    if len(arr) == 0:
-        return np.zeros((0, 3), dtype=np.float32)
-    if fmt == 0 and dim >= 3:
-        return np.frombuffer(np.ascontiguousarray(arr[:, off : off + 12]).tobytes(), dtype='<f4').reshape(-1, 3).copy()
-    if fmt == 1 and dim >= 3:
-        return (
-            np.frombuffer(np.ascontiguousarray(arr[:, off : off + 6]).tobytes(), dtype='<f2')
-            .reshape(-1, 3)
-            .astype(np.float32)
-        )
-    return None
-
-
-def _mesh_submesh_triangles(rel):
-    """Return list of (N,) int32 triangle index arrays, one per submesh (empty for non-triangle topology)."""
-    idx_raw = bytes(rel['m_IndexBuffer'])
-    fmt = int(rel.get('m_IndexFormat', 0))
-    elem = 4 if fmt else 2
-    dtype = '<u4' if fmt else '<u2'
-    out = []
-    for sub in rel['m_SubMeshes']:
-        if int(sub.get('topology', 0)) != 0:
-            out.append(np.zeros(0, dtype=np.int32))
-            continue
-        fb = int(sub['firstByte'])
-        cnt = int(sub['indexCount'])
-        base_v = int(sub.get('baseVertex', 0))
-        arr = np.frombuffer(idx_raw[fb : fb + cnt * elem], dtype=dtype).astype(np.int32)
-        if base_v:
-            arr = arr + base_v
-        out.append(arr)
-    return out
-
-
-def _rebuild_mesh_release(base_rel, streams, pos_ch, positions, submesh_tris):
-    """Clone base_rel with updated stream arrays, positions and submesh triangle index arrays."""
-    vcount = len(positions)
-    stream_id, off, fmt, _dim = pos_ch
-    for s, _st, arr in streams:
-        if s == stream_id and vcount:
-            if fmt == 0:
-                arr[:, off : off + 12] = np.ascontiguousarray(positions, dtype='<f4').view(np.uint8).reshape(vcount, 12)
-            elif fmt == 1:
-                arr[:, off : off + 6] = np.ascontiguousarray(positions, dtype='<f2').view(np.uint8).reshape(vcount, 6)
-    index_format = 1 if vcount > 65535 else 0
-    idx_dtype = '<u4' if index_format else '<u2'
-    idx_bytes = bytearray()
-    sub_dicts = []
-    for sub_orig, tris in zip(base_rel['m_SubMeshes'], submesh_tris, strict=True):
-        arr = np.asarray(tris, dtype=idx_dtype)
-        first_byte = len(idx_bytes)
-        idx_bytes.extend(arr.tobytes())
-        if len(tris):
-            pts = positions[np.asarray(tris, dtype=np.int64)]
-            lo, hi = pts.min(axis=0), pts.max(axis=0)
-            center = ((lo + hi) * 0.5).astype(np.float32)
-            extent = ((hi - lo) * 0.5).astype(np.float32)
-            first_v = int(arr.min())
-            vert_span = int(arr.max()) - first_v + 1
-        else:
-            center = extent = np.zeros(3, dtype=np.float32)
-            first_v = vert_span = 0
-        sub_dicts.append(
-            {
-                'firstByte': first_byte,
-                'indexCount': len(tris),
-                'topology': int(sub_orig.get('topology', 0)),
-                'baseVertex': 0,
-                'firstVertex': first_v,
-                'vertexCount': vert_span,
-                'localAABB': {
-                    'm_Center': {'x': float(center[0]), 'y': float(center[1]), 'z': float(center[2])},
-                    'm_Extent': {'x': float(extent[0]), 'y': float(extent[1]), 'z': float(extent[2])},
-                },
-            }
-        )
-    if vcount:
-        lo, hi = positions.min(axis=0), positions.max(axis=0)
-        center = ((lo + hi) * 0.5).astype(np.float32)
-        extent = ((hi - lo) * 0.5).astype(np.float32)
-    else:
-        center = extent = np.zeros(3, dtype=np.float32)
-    out = dict(base_rel)
-    out['m_SubMeshes'] = sub_dicts
-    out['m_IndexFormat'] = index_format
-    out['m_IndexBuffer'] = list(idx_bytes)
-    out['m_VertexData'] = {
-        'm_VertexCount': vcount,
-        'm_Channels': [dict(c) for c in base_rel['m_VertexData']['m_Channels']],
-        'm_DataSize': _pack_streams(streams),
-    }
-    out['m_LocalAABB'] = {
-        'm_Center': {'x': float(center[0]), 'y': float(center[1]), 'z': float(center[2])},
-        'm_Extent': {'x': float(extent[0]), 'y': float(extent[1]), 'z': float(extent[2])},
-    }
-    return out
-
-
-def _parse_shader_queue(text: str) -> int:
-    m = re.search(r'"Queue"\s*=\s*"([A-Za-z]+)([+-]\d+)?"', text)
-    if not m:
-        return 2000
-    base = _QUEUE_BASE.get(m[1], 2000)
-    return base + (int(m[2]) if m[2] else 0)
-
-
-def _decode_channel(streams, ch, dim_wanted):
-    dim = int(ch['dimension']) & 0xF
-    if dim == 0:
-        return None
-    stream_id = int(ch['stream'])
-    off = int(ch['offset'])
-    fmt = int(ch['format'])
-    arr = next((a for s, _st, a in streams if s == stream_id), None)
-    if arr is None:
-        return None
-    n = len(arr)
-    if n == 0:
-        return np.zeros((0, dim_wanted), dtype=np.uint8 if fmt == 2 else np.float32)
-    fsize = _CHANNEL_FMT_SIZE.get(fmt, 4)
-    raw = np.ascontiguousarray(arr[:, off : off + dim * fsize]).tobytes()
-    if fmt == 0:
-        vals = np.frombuffer(raw, dtype='<f4').reshape(n, dim)
-        return vals[:, :dim_wanted].copy()
-    if fmt == 1:
-        vals = np.frombuffer(raw, dtype='<f2').reshape(n, dim).astype(np.float32)
-        return vals[:, :dim_wanted].copy()
-    if fmt == 2:
-        vals = np.frombuffer(raw, dtype=np.uint8).reshape(n, dim)
-        return vals[:, :dim_wanted].copy()
-    return None
-
-
-def mesh_channels_str(rel) -> str:
-    chs = rel['m_VertexData']['m_Channels']
-
-    def has(idx):
-        return idx < len(chs) and (int(chs[idx]['dimension']) & 0xF) > 0
-
-    return (
-        ('n' if has(1) else '')
-        + ('t' if has(2) else '')
-        + ('c' if has(3) else '')
-        + ('0' if has(4) else '')
-        + ('1' if has(5) else '')
-        + ('2' if has(6) else '')
-        + ('3' if has(7) else '')
-    )
-
-
-def mesh_extract_attrs(rel):
-    """Extract (positions, normals, tangents, colors_u8, uv0, uv1, submesh_tris, submesh_topos, channels_str)."""
-    vd = rel['m_VertexData']
-    streams, _pos_ch = _mesh_streams(vd)
-    chs = vd['m_Channels']
-    pos = _decode_channel(streams, chs[0], 3) if len(chs) > 0 else None
-    nrm = _decode_channel(streams, chs[1], 3) if len(chs) > 1 else None
-    tan = _decode_channel(streams, chs[2], 4) if len(chs) > 2 else None
-    col_raw = _decode_channel(streams, chs[3], 4) if len(chs) > 3 else None
-    if col_raw is not None and col_raw.dtype != np.uint8:
-        col = np.clip(np.round(col_raw * 255.0), 0, 255).astype(np.uint8)
-    else:
-        col = col_raw
-    uv0 = _decode_channel(streams, chs[4], 2) if len(chs) > 4 else None
-    uv1 = _decode_channel(streams, chs[5], 2) if len(chs) > 5 else None
-    subs = _mesh_submesh_triangles(rel)
-    topos = [int(sub.get('topology', 0)) for sub in rel['m_SubMeshes']]
-    return pos, nrm, tan, col, uv0, uv1, subs, topos, mesh_channels_str(rel)
-
-
-def make_mesh_release_full(
-    name: str,
-    positions: np.ndarray,
-    submeshes: list,
-    normals=None,
-    tangents=None,
-    colors=None,
-    uv0=None,
-    uv1=None,
-    readable: bool = False,
-):
-    """Build a Unity 2018.2 release Mesh (class 43) with arbitrary channels (pos, nrm, tan, col, uv0, uv1)."""
-    vcount = len(positions)
-    index_format = 1 if vcount > 65535 else 0
-    idx_dtype = '<u4' if index_format else '<u2'
-    idx_bytes = bytearray()
-    sub_dicts = []
-    for tris in submeshes:
-        arr = np.asarray(tris, dtype=idx_dtype)
-        first_byte = len(idx_bytes)
-        idx_bytes.extend(arr.tobytes())
-        if len(tris):
-            pts = positions[np.asarray(tris, dtype=np.int64)]
-            lo, hi = pts.min(axis=0), pts.max(axis=0)
-            center = ((lo + hi) * 0.5).astype(np.float32)
-            extent = ((hi - lo) * 0.5).astype(np.float32)
-            first_v = int(arr.min())
-            vert_span = int(arr.max()) - first_v + 1
-        else:
-            center = extent = np.zeros(3, dtype=np.float32)
-            first_v = vert_span = 0
-        sub_dicts.append(
-            {
-                'firstByte': first_byte,
-                'indexCount': len(tris),
-                'topology': 0,
-                'baseVertex': 0,
-                'firstVertex': first_v,
-                'vertexCount': vert_span,
-                'localAABB': {
-                    'm_Center': {'x': float(center[0]), 'y': float(center[1]), 'z': float(center[2])},
-                    'm_Extent': {'x': float(extent[0]), 'y': float(extent[1]), 'z': float(extent[2])},
-                },
-            }
-        )
-    if vcount:
-        lo, hi = positions.min(axis=0), positions.max(axis=0)
-        center = ((lo + hi) * 0.5).astype(np.float32)
-        extent = ((hi - lo) * 0.5).astype(np.float32)
-    else:
-        center = extent = np.zeros(3, dtype=np.float32)
-    channels = [{'stream': 0, 'offset': 0, 'format': 0, 'dimension': 0} for _ in range(14)]
-    offset = 0
-    channels[0] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 3}
-    offset += 12
-    has_n = normals is not None and len(normals) == vcount
-    if has_n:
-        channels[1] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 3}
-        offset += 12
-    has_t = tangents is not None and len(tangents) == vcount
-    if has_t:
-        channels[2] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 4}
-        offset += 16
-    has_c = colors is not None and len(colors) == vcount
-    if has_c:
-        channels[3] = {'stream': 0, 'offset': offset, 'format': 2, 'dimension': 4}
-        offset += 4
-    has_0 = uv0 is not None and len(uv0) == vcount
-    if has_0:
-        channels[4] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 2}
-        offset += 8
-    has_1 = uv1 is not None and len(uv1) == vcount
-    if has_1:
-        channels[5] = {'stream': 0, 'offset': offset, 'format': 0, 'dimension': 2}
-        offset += 8
-    buf = np.zeros((vcount, offset), dtype=np.uint8)
-    if vcount:
-        o = 0
-        buf[:, o : o + 12] = np.ascontiguousarray(positions, dtype='<f4').view(np.uint8).reshape(vcount, 12)
-        o += 12
-        if has_n:
-            buf[:, o : o + 12] = np.ascontiguousarray(normals, dtype='<f4').view(np.uint8).reshape(vcount, 12)
-            o += 12
-        if has_t:
-            buf[:, o : o + 16] = np.ascontiguousarray(tangents, dtype='<f4').view(np.uint8).reshape(vcount, 16)
-            o += 16
-        if has_c:
-            buf[:, o : o + 4] = np.ascontiguousarray(colors, dtype=np.uint8).reshape(vcount, 4)
-            o += 4
-        if has_0:
-            buf[:, o : o + 8] = np.ascontiguousarray(uv0, dtype='<f4').view(np.uint8).reshape(vcount, 8)
-            o += 8
-        if has_1:
-            buf[:, o : o + 8] = np.ascontiguousarray(uv1, dtype='<f4').view(np.uint8).reshape(vcount, 8)
-            o += 8
-    zero_packed = {'m_NumItems': 0, 'm_Range': 0.0, 'm_Start': 0.0, 'm_Data': [], 'm_BitSize': 0}
-    zero_int = {'m_NumItems': 0, 'm_Data': [], 'm_BitSize': 0}
-    return {
-        'm_Name': name,
-        'm_SubMeshes': sub_dicts,
-        'm_Shapes': {'vertices': [], 'shapes': [], 'channels': [], 'fullWeights': []},
-        'm_BindPose': [],
-        'm_BoneNameHashes': [],
-        'm_RootBoneNameHash': 0,
-        'm_MeshCompression': 0,
-        'm_IsReadable': bool(readable),
-        'm_KeepVertices': False,
-        'm_KeepIndices': False,
-        'm_IndexFormat': index_format,
-        'm_IndexBuffer': list(idx_bytes),
-        'm_VertexData': {'m_VertexCount': vcount, 'm_Channels': channels, 'm_DataSize': buf.tobytes()},
-        'm_CompressedMesh': {
-            'm_Vertices': dict(zero_packed),
-            'm_UV': dict(zero_packed),
-            'm_Normals': dict(zero_packed),
-            'm_Tangents': dict(zero_packed),
-            'm_Weights': dict(zero_int),
-            'm_NormalSigns': dict(zero_int),
-            'm_TangentSigns': dict(zero_int),
-            'm_FloatColors': dict(zero_packed),
-            'm_BoneIndices': dict(zero_int),
-            'm_Triangles': dict(zero_int),
-            'm_UVInfo': 0,
-        },
-        'm_LocalAABB': {
-            'm_Center': {'x': float(center[0]), 'y': float(center[1]), 'z': float(center[2])},
-            'm_Extent': {'x': float(extent[0]), 'y': float(extent[1]), 'z': float(extent[2])},
-        },
-        'm_MeshUsageFlags': 0,
-        'm_BakedConvexCollisionMesh': b'',
-        'm_BakedTriangleCollisionMesh': b'',
-        'm_MeshMetrics[0]': 1.0,
-        'm_MeshMetrics[1]': 1.0,
-    }
-
-
-def make_atlas_texture_release(name: str, rgba: np.ndarray, alpha: bool, filter_mode: int):
-    """Encode bottom-row-first RGBA uint8 array as DXT1/DXT5 Texture2D release dict + stream_data bytes."""
-    h, w = rgba.shape[:2]
-    fmt = textures.DXT5 if alpha else textures.DXT1
-    stream_data = textures.encode_level(np.ascontiguousarray(rgba, dtype=np.uint8), fmt)
-    tex_dict = {
-        'm_Name': name,
-        'm_ForcedFallbackFormat': textures.RGBA32,
-        'm_DownscaleFallback': False,
-        'm_Width': int(w),
-        'm_Height': int(h),
-        'm_CompleteImageSize': len(stream_data),
-        'm_TextureFormat': fmt,
-        'm_MipCount': 1,
-        'm_IsReadable': False,
-        'm_StreamingMipmaps': False,
-        'm_StreamingMipmapsPriority': 0,
-        'm_ImageCount': 1,
-        'm_TextureDimension': 2,
-        'm_TextureSettings': {
-            'm_FilterMode': int(filter_mode),
-            'm_Aniso': 1,
-            'm_MipBias': 0.0,
-            'm_WrapU': 1,  # Clamp
-            'm_WrapV': 1,
-            'm_WrapW': 1,
-        },
-        'm_LightmapFormat': 0,
-        'm_ColorSpace': 1,
-        'image data': b'',
-        'm_StreamData': {'offset': 0, 'size': 0, 'path': ''},
-    }
-    return tex_dict, stream_data
-
-
-def matrix_to_yaml(mat) -> dict:
-    return {f'e{r}{c}': repr(float(mat[r, c])) for r in range(4) for c in range(4)}
-
-
-def clone_material_release(g: SceneGraph, ref):
-    """Clone a Material (project .mat or SyntheticObject) into a mutable release Material dict."""
-    key = mesh_key(ref)
-    if key is None:
-        return None
-    guid, fid = key
-    if guid is None:
-        syn = g.sc.synthetic.get(fid)
-        if syn is None or syn.class_id != 21:
-            return None
-        d = syn.data
-        sp = d['m_SavedProperties']
-        return {
-            **d,
-            'm_SavedProperties': {
-                'm_TexEnvs': [(k, dict(v)) for k, v in sp['m_TexEnvs']],
-                'm_Floats': list(sp['m_Floats']),
-                'm_Colors': [(k, dict(v)) for k, v in sp['m_Colors']],
-            },
-        }
-    asset = g.info.db.by_guid.get(guid)
-    if asset is None or not asset.is_yaml or asset.classes.get(fid) != 21:
-        return None
-    doc = asset.docs.get(fid)
-    if doc is None:
-        return None
-    rel, _ = convert.convert(21, doc.fields, _IdentityPptrCtx())
-    return rel
-
-
-def shader_disable_batching(g: SceneGraph, ref, cache) -> bool:
-    key = mesh_key(ref)
-    if key is None:
-        return False
-    if key in cache:
-        return cache[key]
-    guid, _fid = key
-    res = False
-    if guid is not None:
-        asset = g.info.db.by_guid.get(guid)
-        spath = (g.info.project / asset.path) if asset is not None else None
-        if spath is not None and spath.is_file():
-            text = spath.read_text(encoding='utf-8', errors='replace')
-            res = bool(re.search(r'"DisableBatching"\s*=\s*"True"', text))
-    cache[key] = res
-    return res
-
-
-def shader_info(g: SceneGraph, ref, cache):
-    """Return (shader_name, default_render_queue) for a m_Shader reference."""
-    key = mesh_key(ref)
-    if key is None:
-        return None, 2000
-    if key in cache:
-        return cache[key]
-    guid, fid = key
-    if guid is None:
-        ed = shader_object.editor_builtin_shaders().get(fid)
-        if ed is None:
-            info = (None, 2000)
-        else:
-            pf = ed['m_ParsedForm']
-            subs = pf.get('m_SubShaders') or ()
-            q = int(subs[0].get('m_RenderQueue', 2000)) if subs else 2000
-            info = (pf['m_Name'], q)
-    else:
-        asset = g.info.db.by_guid.get(guid)
-        spath = (g.info.project / asset.path) if asset is not None else None
-        if spath is None or not spath.is_file():
-            info = (None, 2000)
-        else:
-            text = spath.read_text(encoding='utf-8', errors='replace')
-            m = re.search(r'Shader\s+"([^"]+)"', text)
-            info = (m[1] if m else None, _parse_shader_queue(text))
-    cache[key] = info
-    return info
-
-
-def material_info(g: SceneGraph, ref, mat_cache, shader_cache):
-    """Return (mat_name, shader_name, render_queue, depth_layer) for a material reference."""
-    key = mesh_key(ref)
-    if key is None:
-        return None
-    if key in mat_cache:
-        return mat_cache[key]
-    guid, fid = key
-    if guid is None:
-        syn = g.sc.synthetic.get(fid)
-        if syn is None or syn.class_id != 21:
-            mat_cache[key] = None
-            return None
-        d = syn.data
-        mat_name = d.get('m_Name', '')
-        s_name, s_q = shader_info(g, d.get('m_Shader'), shader_cache)
-        custom_q = int(d.get('m_CustomRenderQueue', -1))
-        floats = dict(d.get('m_SavedProperties', {}).get('m_Floats', ()))
-        depth_layer = floats.get('_CrowDepthLayer')
-    else:
-        asset = g.info.db.by_guid.get(guid)
-        if asset is None or not asset.is_yaml or asset.classes.get(fid) != 21:
-            mat_cache[key] = None
-            return None
-        doc = asset.docs.get(fid)
-        if doc is None:
-            mat_cache[key] = None
-            return None
-        f = doc.fields
-        mat_name = f.get('m_Name', '')
-        s_name, s_q = shader_info(g, f.get('m_Shader'), shader_cache)
-        custom_q = int(f.get('m_CustomRenderQueue', -1))
-        depth_layer = None
-        floats = (f.get('m_SavedProperties') or {}).get('m_Floats')
-        if isinstance(floats, dict):
-            if '_CrowDepthLayer' in floats:
-                depth_layer = float(floats['_CrowDepthLayer'])
-        elif isinstance(floats, list):
-            for entry in floats:
-                if isinstance(entry, dict) and '_CrowDepthLayer' in entry:
-                    depth_layer = float(entry['_CrowDepthLayer'])
-                    break
-    rq = custom_q if custom_q != -1 else s_q
-    res = (mat_name, s_name, rq, depth_layer)
-    mat_cache[key] = res
-    return res
-
-
 # --------------------------------------------------------------------------- Pass 10a: CullHidden (Pool rocks)
 
 HIDDEN_AREAS = {'Pool'}
@@ -2056,19 +939,19 @@ def _is_closed_mesh(vertices: np.ndarray, triangles: np.ndarray) -> bool:
     return bool(edges) and all(n == 2 for n in edges.values())
 
 
-def cull_hidden(g: SceneGraph):
+def cull_hidden(g: se.SceneGraph):
     """Offline CrowMeshCombineBake.CullHidden (tools/downgrade/unity/MeshCombineBake.cs)."""
     if g.name not in HIDDEN_AREAS:
         return
     filters = [d for d in g.sc.docs if d.class_id == 33]
     uses = {}
     for mf in filters:
-        key = mesh_key(mf.fields.get('m_Mesh'))
+        key = mo.mesh_key(mf.fields.get('m_Mesh'))
         if key is not None:
             uses[key] = uses.get(key, 0) + 1
     placings = []
     for mf in filters:
-        key = mesh_key(mf.fields.get('m_Mesh'))
+        key = mo.mesh_key(mf.fields.get('m_Mesh'))
         if key is None or uses.get(key, 0) < HIDDEN_MIN_USES:
             continue
         go_id = int(mf.fields['m_GameObject']['fileID'])
@@ -2088,13 +971,13 @@ def cull_hidden(g: SceneGraph):
     for _, _, _, key in placings:
         if key in geom:
             continue
-        rel = load_mesh_release(g, key, mesh_cache)
+        rel = mo.load_mesh_release(g, key, mesh_cache)
         if rel is None or len(rel['m_SubMeshes']) != 1:
             geom[key] = None
             continue
-        streams, pos_ch = _mesh_streams(rel['m_VertexData'])
-        pos = _mesh_positions(streams, pos_ch) if pos_ch is not None else None
-        tris = _mesh_submesh_triangles(rel)[0]
+        streams, pos_ch = mo.mesh_streams(rel['m_VertexData'])
+        pos = mo.mesh_positions(streams, pos_ch) if pos_ch is not None else None
+        tris = mo.mesh_submesh_triangles(rel)[0]
         if pos is None or len(tris) < 3:
             geom[key] = None
             continue
@@ -2185,7 +1068,7 @@ def cull_hidden(g: SceneGraph):
         new_streams = [(s, st, arr[used].copy()) for s, st, arr in streams]
         new_pos = pos[used].copy()
         new_tris = remap[keep_t3.ravel()]
-        new_rel = _rebuild_mesh_release(rel, new_streams, pos_ch, new_pos, [new_tris])
+        new_rel = mo.rebuild_mesh_release(rel, new_streams, pos_ch, new_pos, [new_tris])
         new_fid = g.sc.add_synthetic(43, new_rel)
         mf.fields['m_Mesh'] = {'fileID': str(new_fid)}
     log(
@@ -2202,7 +1085,7 @@ BACKING_CELL = 1.0
 BACKING_FACING = 0.9
 
 
-def backing_faces(g: SceneGraph):
+def backing_faces(g: se.SceneGraph):
     """Offline CrowBackingFaces (tools/downgrade/unity/BackingFaces.cs)."""
     renderers = []
     for d in g.sc.docs:
@@ -2210,7 +1093,7 @@ def backing_faces(g: SceneGraph):
             continue
         go_id = int(d.fields['m_GameObject']['fileID'])
         mf = g.component(go_id, 33)
-        if mf is None or mesh_key(mf.fields.get('m_Mesh')) is None:
+        if mf is None or mo.mesh_key(mf.fields.get('m_Mesh')) is None:
             continue
         tr_id = g.tr_of_go.get(go_id)
         if tr_id is None:
@@ -2227,24 +1110,24 @@ def backing_faces(g: SceneGraph):
 
     def get_geom(key):
         if key not in geom_cache:
-            rel = load_mesh_release(g, key, mesh_cache)
+            rel = mo.load_mesh_release(g, key, mesh_cache)
             if rel is None:
                 geom_cache[key] = None
             else:
-                streams, pos_ch = _mesh_streams(rel['m_VertexData'])
-                pos = _mesh_positions(streams, pos_ch) if pos_ch is not None else None
-                subs = _mesh_submesh_triangles(rel)
+                streams, pos_ch = mo.mesh_streams(rel['m_VertexData'])
+                pos = mo.mesh_positions(streams, pos_ch) if pos_ch is not None else None
+                subs = mo.mesh_submesh_triangles(rel)
                 geom_cache[key] = (rel, streams, pos_ch, pos, subs) if pos is not None else None
         return geom_cache[key]
 
     def is_layered(mref):
-        info = material_info(g, mref, mat_cache, shader_cache)
+        info = mo.material_info(g, mref, mat_cache, shader_cache, float_prop='_CrowDepthLayer')
         return (
             info is not None and info[1] == 'CrowVita/Lit' and info[2] <= 2450 and info[3] is not None and info[3] < 0.0
         )
 
     def is_plain(mref):
-        info = material_info(g, mref, mat_cache, shader_cache)
+        info = mo.material_info(g, mref, mat_cache, shader_cache)
         return info is not None and info[1] is not None and info[2] <= 2450 and 'unlit' in info[1].lower()
 
     # Collect depth-layered lit faces into spatial cells
@@ -2254,7 +1137,7 @@ def backing_faces(g: SceneGraph):
         layered_subs = [s for s, mref in enumerate(mats) if is_layered(mref)]
         if not layered_subs:
             continue
-        gdata = get_geom(mesh_key(mf.fields.get('m_Mesh')))
+        gdata = get_geom(mo.mesh_key(mf.fields.get('m_Mesh')))
         if gdata is None:
             continue
         _rel, _streams, _pos_ch, pos, subs = gdata
@@ -2302,7 +1185,7 @@ def backing_faces(g: SceneGraph):
         plain_subs = [s for s, mref in enumerate(mats) if is_plain(mref)]
         if not plain_subs:
             continue
-        mkey = mesh_key(mf.fields.get('m_Mesh'))
+        mkey = mo.mesh_key(mf.fields.get('m_Mesh'))
         gdata = get_geom(mkey)
         if gdata is None:
             continue
@@ -2375,7 +1258,7 @@ def backing_faces(g: SceneGraph):
         copies_arr = np.asarray(copies, dtype=np.int64)
         new_streams = [(s, st, np.concatenate([arr, arr[copies_arr]], axis=0)) for s, st, arr in streams]
         new_pos = np.concatenate([pos, np.asarray(extra_pos, dtype=np.float32)], axis=0)
-        new_rel = _rebuild_mesh_release(rel, new_streams, pos_ch, new_pos, new_subs)
+        new_rel = mo.rebuild_mesh_release(rel, new_streams, pos_ch, new_pos, new_subs)
         new_fid = g.sc.add_synthetic(43, new_rel)
         mf.fields['m_Mesh'] = {'fileID': str(new_fid)}
         meshes_moved += 1
@@ -2398,7 +1281,7 @@ def process_scene(sc, info):
     proj = info.project
     if proj not in _scripts_cache:
         _scripts_cache[proj] = scripts.Scripts(proj)
-    g = SceneGraph(sc, info, _scripts_cache[proj])
+    g = se.SceneGraph(sc, info, _scripts_cache[proj])
     mesh_cache = {}
 
     if switches['CROW_VARIANT_BAKE'] == 'on':
