@@ -77,6 +77,7 @@ namespace CrowCompat
             Guard("Loading", Loading.Install);
             Guard("PowerWatch", PowerWatch.Install);  // sleep and resume: the clock keeper's hold (PowerWatch.cs), before Clock
             Guard("Clock", Clock.Install);
+            Guard("Trophies", Trophies.Install);  // PS Vita trophies (kit:compat/Trophies.cs, CrowTrophy.suprx), after PowerWatch
             Guard("Alloc", Alloc.Install);
             Guard("IdleAudio", IdleAudio.Install);
             Guard("Fight", Fight.Install);  // -crow-fight: the fight benchmark (Fight.cs)

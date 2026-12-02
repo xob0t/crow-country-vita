@@ -247,13 +247,15 @@ def extra_scenes(project: Path):
                 for d in pdocs
                 if d.class_id in (4, 224) and int(d.fields['m_GameObject']['fileID']) == root_go
             )
-            content = MARA_SCENE_TEMPLATE.format(
-                instance_id=MARA_INSTANCE_ID,
-                root_tr=root_tr,
-                root_go=root_go,
-                prefab_guid=guid,
-                clone_name=f'{prefab.stem}(Clone)',
-            )
+            content = MARA_SCENE_TEMPLATE
+            for placeholder, value in (
+                ('{instance_id}', MARA_INSTANCE_ID),
+                ('{root_tr}', str(root_tr)),
+                ('{root_go}', str(root_go)),
+                ('{prefab_guid}', guid),
+                ('{clone_name}', f'{prefab.stem}(Clone)'),
+            ):
+                content = content.replace(placeholder, value)
             mara_scene.write_text(content, encoding='utf-8')
         added.append(MARA_SCENE_PATH)
     return added

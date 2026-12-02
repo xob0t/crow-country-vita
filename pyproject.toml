@@ -24,7 +24,7 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-vitakit = { git = "https://github.com/xob0t/vita-port-kit", rev = "1f7a3ef1d288e5abe5b40e834272d6df69f42cdf" }
+vitakit = { git = "https://github.com/xob0t/vita-port-kit", rev = "fd1c7b38f8618befcec4412f95c7ecd0edb67d0d" }
 
 [dependency-groups]
 dev = [
